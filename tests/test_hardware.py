@@ -17,8 +17,9 @@ from localmodels.hardware import inspect_hardware, network_filesystem, resolve_d
 
 
 @pytest.fixture(autouse=True)
-def _every_gpu_visible(monkeypatch) -> None:
+def _every_gpu_visible_and_no_memory_limit(monkeypatch) -> None:
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(hw_mod, "_PROC_CGROUP", Path("/nonexistent"))  # not the limit the tests run under
 
 
 def test_inspect_hardware_never_raises() -> None:
@@ -177,6 +178,43 @@ def test_host_available_bytes_with_huge_pages_is_the_free_huge_pages(tmp_path) -
 
 def test_host_available_bytes_unreadable_is_none(tmp_path) -> None:
     assert hw_mod.host_available_bytes(str(tmp_path / "absent")) is None
+
+
+def test_a_cgroup_limit_bounds_the_host_figure_but_not_available_memory(monkeypatch, tmp_path) -> None:
+    mib = 1024**2
+    root = tmp_path / "cgroup"
+    own = root / "job" / "step"
+    own.mkdir(parents=True)
+
+    def level(folder: Path, limit: str, held: int, cache: int) -> None:
+        (folder / "memory.max").write_text(f"{limit}\n")
+        (folder / "memory.current").write_text(f"{held * mib}\n")
+        stat = f"anon 7\nfile {cache * mib}\nactive_file {mib}\ninactive_file {(cache - 1) * mib}\n"
+        (folder / "memory.stat").write_text(stat)
+
+    proc = tmp_path / "self"
+    proc.write_text("0::/job/step\n")
+    monkeypatch.setattr(hw_mod, "_CGROUP_ROOT", root)  # the root itself has no memory.max
+    monkeypatch.setattr(hw_mod, "_PROC_CGROUP", proc)
+    meminfo, machine = _meminfo(tmp_path), 113377280 * 1024
+    level(own, "max", 400, 300)
+    level(root / "job", "max", 400, 300)
+    assert hw_mod.host_available_bytes(meminfo) == machine  # no limit on any level
+
+    level(root / "job", str(1000 * mib), 400, 300)  # the limit is the parent's; its file cache is room
+    assert hw_mod.host_available_bytes(meminfo) == 900 * mib
+    cpu = hw_mod.available_memory("cpu", meminfo)
+    assert cpu is not None
+    assert cpu.bytes == machine  # the launcher's guards weigh the machine: a job's ask refuses no start (D30)
+    _fake_cuda(monkeypatch, "[N/A]\n")  # the GB10's GPU memory is charged to no cgroup
+    gpu = hw_mod.available_memory("cuda", meminfo)
+    assert gpu is not None
+    assert gpu.bytes == machine
+
+    level(own, str(500 * mib), 600, 50)  # the tightest level counts, and a level over its limit has no room
+    assert hw_mod.host_available_bytes(meminfo) == 0
+    proc.write_text("5:memory:/job\n")  # version 1: not read
+    assert hw_mod.host_available_bytes(meminfo) == machine
 
 
 def test_unified_gpu_by_smi_gets_the_host_figure(monkeypatch, tmp_path) -> None:

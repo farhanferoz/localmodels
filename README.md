@@ -25,6 +25,8 @@ touch its configuration. The setup repository installs it from this repository w
   the driver's own free count (`cudaMemGetInfo`, `torch.cuda.mem_get_info`, nvidia-smi) leaves out the page cache and
   after a large file read reports far less than an allocation can get. Decide whether something fits from this, never
   from the driver's count.
+- `localmodels.hardware.host_available_bytes()` — how much this process can allocate from the host's RAM: the
+  machine's figure, or the room under its cgroup (version 2) memory limit when that is smaller, as in a container.
 - `localmodels.params` — derives `llama-server` serving parameters (`n_gpu_layers`, `n_ctx`,
   `n_parallel`, recommended quantisation and size class) as a pure function of measured hardware,
   and classifies a serving tier with an operator-facing warning/recommendation.

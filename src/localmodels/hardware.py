@@ -643,6 +643,10 @@ def _amd_memory_gb(ordinal: int) -> tuple[str, float] | None:
 
 
 _MEMINFO = "/proc/meminfo"
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+_PROC_CGROUP = Path("/proc/self/cgroup")
+_CGROUP_V2_PREFIX = "0::"  # the version 2 line of /proc/self/cgroup; version 1 lines name a controller
+_CGROUP_FILE_CACHE = frozenset({"active_file", "inactive_file"})  # memory.stat: cache the kernel gives back
 _MEMINFO_FIELDS = frozenset({"MemAvailable", "HugePages_Total", "HugePages_Free", "Hugepagesize"})
 
 
@@ -655,8 +659,49 @@ class AvailableMemory(BaseModel):
     source: str  # where the figure comes from, in words, for a log line
 
 
+def _cgroup_room_bytes() -> int | None:
+    """What this process may still allocate under its cgroup's memory limits; None when none is readable.
+
+    Version 2 only. A limit on any level above the process binds too, so the smallest room counts. The file
+    cache a level holds counts as room: the kernel gives it back before it kills (measured 2026-12-21 in a
+    512 MB container without swap: 420 MB allocated after a 400 MB file was cached).
+    """
+    try:
+        lines = _PROC_CGROUP.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    own = next((x.removeprefix(_CGROUP_V2_PREFIX) for x in lines if x.startswith(_CGROUP_V2_PREFIX)), None)
+    if own is None:
+        return None
+    level = _CGROUP_ROOT / own.lstrip("/")
+    rooms = []
+    for folder in (level, *level.parents):
+        try:
+            limit = (folder / "memory.max").read_text(encoding="ascii").strip()
+            if limit != "max":
+                held = int((folder / "memory.current").read_text(encoding="ascii"))
+                stat = (line.split() for line in (folder / "memory.stat").read_text("ascii").splitlines())
+                cache = sum(int(value) for key, value in stat if key in _CGROUP_FILE_CACHE)
+                rooms.append(max(0, int(limit) - max(0, held - cache)))
+        except (OSError, ValueError):  # the root has no memory.max; a level hidden from a container
+            pass
+        if folder == _CGROUP_ROOT:
+            break
+    return min(rooms, default=None)
+
+
 def host_available_bytes(meminfo_path: str = _MEMINFO) -> int | None:
-    """What the host can allocate without swapping; None where /proc/meminfo cannot be read (not Linux).
+    """What this process can allocate from the host's RAM; None where /proc/meminfo cannot be read.
+
+    The machine's figure (``_machine_available_bytes``), or the room left under this process's cgroup memory
+    limit when that is smaller: in a container or a slurm job /proc/meminfo still shows the whole machine.
+    """
+    machine, room = _machine_available_bytes(meminfo_path), _cgroup_room_bytes()
+    return machine if machine is None or room is None else min(machine, room)
+
+
+def _machine_available_bytes(meminfo_path: str = _MEMINFO) -> int | None:
+    """What the machine can allocate without swapping; None where /proc/meminfo cannot be read (not Linux).
 
     NVIDIA's rule for unified memory (DGX Spark User Guide, Known Issues, "Guidance for reporting memory
     resources with unified memory architecture"): ``MemAvailable``, which is free memory plus the page cache
@@ -715,16 +760,18 @@ def available_memory(device: str = "cuda", meminfo_path: str = _MEMINFO) -> Avai
 
     None when it cannot be measured or CUDA_VISIBLE_DEVICES hides the GPU, so a caller can tell "unknown" from
     a number. A GPU with its own memory: that memory's free bytes. A GPU that shares the host's RAM (such as a
-    DGX Spark's GB10): ``host_available_bytes``, because the driver's own free count (``cudaMemGetInfo``,
+    DGX Spark's GB10): the machine's available memory, whatever this process's cgroup limit (the GB10's GPU
+    memory is charged to no cgroup), because the driver's own free count (``cudaMemGetInfo``,
     ``torch.cuda.mem_get_info``, nvidia-smi) leaves out the page cache the kernel gives back on demand, so
     after a large file read it reports far less than an allocation can get (NVIDIA, DGX Spark porting guide:
     "the cudaMemGetInfo API does not account for memory that could potentially be reclaimed"; measured on a
     GB10 on 2026-10-17: 55.9 GB by the driver, 108.1 GB available). Decide whether something fits from this,
-    never from the driver's count. The CPU: ``host_available_bytes``. Apple silicon (MPS): None, macOS has
-    no /proc/meminfo.
+    never from the driver's count. The CPU: the machine's figure too, as the memory
+    guards keep a reserve of the machine free; ``host_available_bytes`` also counts a cgroup limit. Apple
+    silicon (MPS): None, macOS has no /proc/meminfo.
     """
     kind = _parse_device(device)
-    host = None if kind is DeviceType.MPS else host_available_bytes(meminfo_path)
+    host = None if kind is DeviceType.MPS else _machine_available_bytes(meminfo_path)
     unified, source = False, "the host's available memory (MemAvailable)"
     if kind is DeviceType.CUDA:
         _, _, index = device.partition(":")
