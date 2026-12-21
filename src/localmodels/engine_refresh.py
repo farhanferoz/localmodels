@@ -1929,7 +1929,7 @@ class EngineWalk:
             if pruned.removed or pruned.failed:
                 reports.append(f"{engine.value} prune: removed {pruned.removed}, failed {pruned.failed}")
         self._sparkrun_move()
-        for engine in CONTAINER_ENGINES:
+        for engine in config.job_settings().engine_refresh.engines:
             for source in sources_for(engine):
                 self._plan(engine, source)
         commit = current_commit(llama_home(self.home))

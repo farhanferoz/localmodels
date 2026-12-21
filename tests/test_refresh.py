@@ -1077,6 +1077,7 @@ def test_the_first_walk_bootstraps_an_engine_in_one_chain_with_the_adjacent_pull
         "candidate",
     )
     assert plans[("sglang", "official")].reason == "no new tag"
+    assert {engine for engine, _ in plans} == {"vllm", "sglang"}  # the settings leave TensorRT-LLM out
     assert [job.job for job in record.jobs] == ["101", "102", "103", "104", "105", "106", "107"]
 
 

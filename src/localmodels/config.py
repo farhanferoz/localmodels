@@ -15,7 +15,7 @@ import functools
 import re  # noqa: TC003 - pydantic needs it at runtime
 import tomllib
 from importlib import resources
-from typing import Annotated, Any, Final
+from typing import Annotated, Any, Final, Literal
 
 from pydantic import (
     BaseModel,
@@ -26,6 +26,8 @@ from pydantic import (
     StringConstraints,
     ValidationError,
 )
+
+from .stack import Engine  # noqa: TC001 - pydantic needs it at runtime
 
 JOB_SETTINGS_FILE: Final = "data/job_settings.toml"
 DIGEST_SOURCES_FILE: Final = "data/digest_sources.toml"
@@ -54,6 +56,7 @@ class RefreshJobs(_Section):
 class EngineRefreshJobs(_Section):
     """The container engines' pull, measure, calibrate, same-client and sparkrun jobs."""
 
+    engines: tuple[Literal[Engine.VLLM, Engine.SGLANG, Engine.TRTLLM], ...]
     measure_limit_s: PositiveInt
     calibrate_limit_s: PositiveInt
     same_client_limit_s: PositiveInt
