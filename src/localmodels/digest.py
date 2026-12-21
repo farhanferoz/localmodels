@@ -58,7 +58,7 @@ PYPI_TORCH = PYPI_JSON.format(package="torch")
 #: Its GitHub releases are one tag per hardware variant (-vulkan, -metal, ...); PyPI names the one version.
 PYPI_LLAMA_CPP_PYTHON = PYPI_JSON.format(package="llama-cpp-python")
 PYPI_RELEASE = "https://pypi.org/project/{package}/{version}/"  # the page a reader follows
-TORCH_ARCH_FILE = ".ci/manywheel/build_env_setup.py"
+TORCH_ARCH_FILE = ".ci/wheel/linux/build_env_setup.py"  # moved there by v2.15.0
 AARCH64_ARCHS = re.compile(r'"aarch64"\s*:\s*\{([^}]*)\}')
 SM121 = "121"
 PLAYBOOK_REPO = "NVIDIA/dgx-spark-playbooks"

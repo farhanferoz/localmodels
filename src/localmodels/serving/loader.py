@@ -51,7 +51,7 @@ class TooManyCandidates(ValueError):  # noqa: N818 - reads as a refusal of the d
     """A declaration whose product of values is more than the tune may measure."""
 
 
-def _same(a: JsonScalar, b: JsonScalar) -> bool:
+def _same(a: JsonScalar, b: JsonScalar | None) -> bool:
     """Equal values of one type: ``True`` is not ``1``."""
     return type(a) is type(b) and a == b
 

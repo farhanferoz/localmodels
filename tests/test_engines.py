@@ -324,7 +324,11 @@ def test_prune_removes_only_what_the_keep_list_does_not_name(
     assert "kept trtllm 1.4.0rc3: current, used by follower, used by study" in capsys.readouterr().out
 
 
-def test_engines_command_switches_and_lists(capsys: pytest.CaptureFixture[str]) -> None:
+def test_engines_command_switches_and_lists(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    said = subprocess.CompletedProcess([], 0, "sha256:a\n", "")
+    monkeypatch.setattr("localmodels.engines.run_command", lambda _c: said)
     make(Engine.SGLANG, "v0.5.22-cu130", GateVerdict.FAILED)
     assert main(["engines", "switch", "sglang", "v0.5.22-cu130"]) == 1
     assert "gate verdict is failed" in capsys.readouterr().err
@@ -335,6 +339,9 @@ def test_engines_command_switches_and_lists(capsys: pytest.CaptureFixture[str]) 
         "sglang  v0.5.22-cu130  official  gate: failed  current, image on disk, switched by override  "
         "projects: none"
     )
+    said = subprocess.CompletedProcess([], 1, "", "Error response from daemon: No such image: x")
+    assert main(["engines", "list"]) == 0
+    assert "image on disk" not in capsys.readouterr().out  # Docker's word over the record's
     assert record_path(Engine.SGLANG, "v0.5.22-cu130").is_file()
 
 

@@ -62,6 +62,7 @@ from .engines import (
     list_tags,
     matching_tags,
     newest_untried,
+    on_disk,
     prune,
     read_record,
     records,
@@ -2045,7 +2046,7 @@ class EngineWalk:
         adjacent = older[-1]
         have = read_record(engine, adjacent)
         parents: tuple[JobSpec, ...] = (measure,)
-        if have is None or not have.pulled:
+        if have is None or not on_disk(have, self.docker):
             parents = (self._pull(engine, adjacent, source.publisher), measure)
         self._add(
             EngineJob.CALIBRATE,
@@ -2058,9 +2059,11 @@ class EngineWalk:
         )
 
     def _pull_current(self, engine: Engine, current: str | None) -> None:
-        """Pull `current` again when its image is gone (a rollback): a candidate is compared with it."""
+        """Pull `current` again when its image is gone (rollback, clean-up): candidates run against it."""
         record = read_record(engine, current) if current else None
-        if record is None or record.pulled or not record.image or engine in self._current_pulls:
+        if record is None or not record.image or engine in self._current_pulls:
+            return
+        if on_disk(record, self.docker):
             return
         self._current_pulls.add(engine)
         self._pull(engine, record.tag, record.publisher)
@@ -2352,7 +2355,7 @@ def cmd_engines_calibrate(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     adjacent = older[-1]
     have = read_record(engine, adjacent)
-    pending = have is None or not have.pulled
+    pending = have is None or not on_disk(have)
     refusal = calibration_refusal(engine, tag, adjacent, adjacent_pending=pending)
     if refusal:
         sys.stderr.write(f"not calibrating: {refusal}\n")

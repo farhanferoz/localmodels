@@ -59,10 +59,11 @@ from pydantic import BaseModel, Field
 from . import config
 from .atomic import write_model, write_text_atomically
 from .settings import state_dir
+from .stack import Engine
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +74,9 @@ MIN_CHUNKS_FOR_RATE: Final = 3
 REQUEST_TIMEOUT_S: Final = 900.0
 BENCHY_PACKAGE: Final = "llama-benchy==0.4.0"
 BENCHY_WRITE_TOKENS: Final = 32
+#: Request fields an engine refuses, overridden: SGLang answers 400 to the streamed ``return_token_ids`` that
+#: llama-benchy 0.4.0 always sends (slurm 3352); it then counts tokens from the stream's usage.
+BENCHY_EXTRA_BODY: Final[Mapping[str, str]] = {Engine.SGLANG.value: "return_token_ids=false"}
 # what llama-benchy 0.4.0 prints (corpus.py) when it cannot load the named tokenizer and counts with gpt2's
 BENCHY_GPT2_FALLBACK: Final = "Falling back to 'gpt2' tokenizer"
 # How llama-benchy 0.4.0 (client.py) prints a refused request: it still exits 0 and saves a result whose
@@ -752,7 +756,9 @@ def phase_teacher_forced(target: Target, sizes: Sizes, text: str, engine: str) -
 # --- llama-benchy ---------------------------------------------------------------------------------
 
 
-def benchy_command(url: str, model: str, result_file: Path, *, tokenizer: str | None = None) -> list[str]:
+def benchy_command(
+    url: str, model: str, result_file: Path, *, tokenizer: str | None = None, engine: str = ""
+) -> list[str]:
     """``uvx llama-benchy==0.4.0`` against ``url``: the settings' prompt and runs, writing 32 tokens, as JSON.
 
     llama-benchy appends ``/models`` and ``/chat/completions`` to its base URL itself, so it gets ``url/v1``;
@@ -773,6 +779,8 @@ def benchy_command(url: str, model: str, result_file: Path, *, tokenizer: str | 
     ]
     if tokenizer:
         cmd += ["--tokenizer", tokenizer]
+    if engine in BENCHY_EXTRA_BODY:
+        cmd += ["--extra-body", BENCHY_EXTRA_BODY[engine]]
     return cmd
 
 
@@ -813,11 +821,12 @@ def phase_benchy(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = run_command,
     *,
     tokenizer: str | None = None,
+    engine: str = "",
 ) -> BenchyFigures:
     """Run llama-benchy (through ``runner``) and read its saved JSON."""
     with tempfile.TemporaryDirectory(prefix="benchy-") as folder:
         result_file = Path(folder) / "result.json"
-        done = runner(benchy_command(url, model, result_file, tokenizer=tokenizer))
+        done = runner(benchy_command(url, model, result_file, tokenizer=tokenizer, engine=engine))
         if done.returncode != 0:
             tail = (done.stderr or done.stdout or "").strip().splitlines()[-3:]
             raise PhaseError(f"llama-benchy exited {done.returncode}: {' | '.join(tail)}")
@@ -933,7 +942,9 @@ class _Run:
             case Phase.TEACHER_FORCED:
                 return phase_teacher_forced(self.target, self.sizes, self.pinned().text, self.engine)
             case Phase.BENCHY:
-                return phase_benchy(self.url, self.target.model, self.runner, tokenizer=self.tokenizer)
+                return phase_benchy(
+                    self.url, self.target.model, self.runner, tokenizer=self.tokenizer, engine=self.engine
+                )
 
     def store(self, phase: Phase, data: Any) -> None:
         if phase is Phase.QUALITY:

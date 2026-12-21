@@ -1014,6 +1014,7 @@ def walk(world: World, **kw: Any) -> refresh.RunRecord:
     dry = bool(kw.pop("dry_run", False))
     submitter = refresh.JobSubmitter(record, dry_run=dry)
     after = kw.pop("llama_measure_job", None)
+    kw.setdefault("docker", lambda cmd: subprocess.CompletedProcess(cmd, 0, "sha256:a\n", ""))
     chain = engine_refresh.EngineWalk(
         argparse.Namespace(dry_run=dry, home=str(world.home)),
         world.run_dir,
@@ -1040,7 +1041,12 @@ def test_the_first_walk_bootstraps_an_engine_in_one_chain_with_the_adjacent_pull
             "timothystewart6/vllm-gb10": ["v0.33.0-gb10.0"],
         }
     )
-    record = walk(world, fetch=fetch)
+    put(
+        Engine.VLLM, "v0.32.0"
+    )  # kept for a project, so no prune corrects its record; a clean-up took its image
+    (versions_dir(Engine.VLLM) / "users.toml").write_text('[projects]\nlong = "v0.32.0"\n', encoding="utf-8")
+    gone = subprocess.CompletedProcess([], 1, "", "Error response from daemon: No such image: x")
+    record = walk(world, fetch=fetch, docker=lambda _c: gone)
     pull, measure, adjacent, calibrate, community_pull, community, same_client = submitted(world)
     assert "--tag v0.33.0-gb10.0 --publisher community" in community_pull
     assert "--tag v0.33.0-gb10.0 --mode candidate" in community  # of the official bootstrapped before it
@@ -1142,6 +1148,16 @@ def test_walk_plans_for_candidates_community_builds_tried_tags_and_unreadable_li
     )  # current first: the candidate is compared with it
     assert "--tag v0.33.0" in candidate_pull
     assert gone.engines[0].tag == "v0.33.0"
+
+    world.submitted.unlink()  # the record says pulled, but a clean-up removed the image (run 2026-12-01)
+    put(Engine.VLLM, "v0.32.0", gate=GateVerdict.PASSED)  # still `current`
+    tags = tag_fetch({"vllm/vllm-openai": ["v0.32.0", "v0.33.0"]})
+    for said, pulls_current in (("Error response from daemon: No such image: x", True), ("no daemon", False)):
+        failed = subprocess.CompletedProcess([], 1, "", said)
+        walk(world, fetch=tags, docker=lambda _c, done=failed: done)
+        assert ("--tag v0.32.0 --publisher official" in submitted(world)[0]) is pulls_current
+        world.submitted.unlink()
+    walk(world, fetch=tags)
 
     world.submitted.unlink()
     put(Engine.SGLANG, "v0.5.23-cu130")  # pulled, never judged (its measure job never got the card)
@@ -1502,6 +1518,9 @@ def test_engines_pull_and_calibrate_submit_their_jobs(
     monkeypatch.setattr(
         "localmodels.engines.urllib_fetch", tag_fetch({"vllm/vllm-openai": ["v0.32.0", "v0.33.0"]})
     )
+    put(Engine.VLLM, "v0.32.0")  # recorded as pulled, but Docker no longer has it
+    gone = subprocess.CompletedProcess([], 1, "", "Error response from daemon: No such image: x")
+    monkeypatch.setattr("localmodels.engines.run_command", lambda _c: gone)
     assert main(["engines", "calibrate", "vllm"]) == 0
     adjacent_pull, calibrate = submitted(world)
     assert "--tag v0.32.0" in adjacent_pull

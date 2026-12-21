@@ -275,6 +275,8 @@ def test_benchy_command_is_pinned_and_its_json_read(tmp_path: Path) -> None:
         "--format": "json",
         "--save-result": str(tmp_path / "r.json"),
     }
+    sglang = engine_bench.benchy_command("http://h:1/", "m", tmp_path / "r.json", engine="sglang")
+    assert sglang == [*cmd, "--extra-body", "return_token_ids=false"]  # it refuses the field when streaming
     seen: list[list[str]] = []
 
     def failing(c: list[str]) -> subprocess.CompletedProcess[str]:

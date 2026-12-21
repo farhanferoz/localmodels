@@ -774,6 +774,20 @@ def _image_id(reference: str, runner: Runner) -> str | None:
     return (done.stdout.strip() or None) if done.returncode == 0 else None
 
 
+def on_disk(record: VersionRecord, runner: Runner = docker_runner) -> bool:
+    """Whether ``record``'s image is on disk: Docker's word when it says the image is gone, else the record's.
+
+    An image can go without this module: the machine's own clean-up removes unused registry images.
+    """
+    if not record.pulled or not record.image:
+        return False
+    done = runner(["docker", "image", "inspect", "--format", "{{.Id}}", record.image])
+    gone = done.returncode != 0 and NO_SUCH_IMAGE in done.stderr
+    if gone:
+        log.info("%s %s: recorded as pulled, but Docker has no such image", record.engine.value, record.tag)
+    return not gone
+
+
 def _image_references(record: VersionRecord, runner: Runner) -> list[str]:
     """The names to remove for ``record``'s image: its digest, and its tag while that names the same image.
 
@@ -848,7 +862,7 @@ def cmd_list(_args: argparse.Namespace) -> int:
             notes = [
                 *([CURRENT] if record.tag == current else []),
                 *([PREVIOUS] if record.tag == previous else []),
-                *(["image on disk"] if record.pulled else []),
+                *(["image on disk"] if on_disk(record) else []),
                 *(["switched by override"] if (folder / record.tag / OVERRIDE_FILE).is_file() else []),
             ]
             projects = named_by(record.tag, current, users, by_prefix=False)
