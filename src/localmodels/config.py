@@ -104,6 +104,7 @@ class DigestSources(_Section):
     """What the monthly digest watches."""
 
     max_lines_per_source: PositiveInt
+    max_pages: PositiveInt
     llama_paths: tuple[str, ...]
     llama_title_words: re.Pattern[str]
     llama_discussions: tuple[PositiveInt, ...]
@@ -115,6 +116,8 @@ class DigestSources(_Section):
     arena_tools: tuple[str, ...]
     hf_orgs: tuple[str, ...]
     hf_families: re.Pattern[str]
+    hf_late_publish_days: PositiveInt
+    hf_models_per_org: PositiveInt
 
 
 def _read[T: BaseModel](name: str, model: type[T]) -> T:

@@ -3,6 +3,7 @@
 # Patterns are Python regular expressions; (?i) makes one ignore case.
 
 max_lines_per_source = 15  # findings printed per source; the rest are counted
+max_pages = 50  # a GitHub or forum list still going after this many pages is reported as a failed check
 
 # llama.cpp: commits under these paths whose title matches llama_title_words, and these discussions
 llama_paths = [
@@ -50,3 +51,6 @@ arena_tools = [
 # Hugging Face: organisations whose new models are checked, and the model families we serve
 hf_orgs = ["Qwen", "unsloth", "google", "microsoft", "openai", "nvidia", "ggml-org"]
 hf_families = "(?i)qwen|phi|gemma|gpt-oss|nemotron|glm|llama"
+# a repository made public this many days after it was created is still reported as new (39 days seen in 2026)
+hf_late_publish_days = 90
+hf_models_per_org = 500  # newest models read; the busiest organisation created 500 in a year

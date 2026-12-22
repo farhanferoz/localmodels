@@ -137,7 +137,7 @@ localmodels lease {status,acquire,wait,begin-wait,admitted,release} --project NA
 localmodels rules {show KIND,check}
 localmodels settings {show --model REPO (--revision REV | --file NAME) --kind KIND,check,tune,require}
 localmodels llama {build --commit SHA,list,switch COMMIT,prune}
-localmodels digest run
+localmodels digest run [--source D12]
 localmodels refresh {run,build,measure,status,engine-pull,engine-measure,engine-calibrate,same-client,sparkrun-compare}
 localmodels engines {list,switch,pull,calibrate,approve,approvals,prune,measure,prompts,reap}
 ```
@@ -261,7 +261,7 @@ Only PyTorch tunes are queued so far.
 
 ## Monthly digest
 
-`localmodels digest run [--out DIR]` checks the 13 sources that can change a serving or training rule (llama.cpp
+`localmodels digest run [--out DIR] [--source D12]` checks the 13 sources that can change a serving or training rule (llama.cpp
 commits and discussions, PyTorch and its libraries, vLLM/SGLang/TRT-LLM, NVIDIA's Spark pages, the NVIDIA forum,
 playbooks, Spark Arena, new models, and this host's driver, kernel and DGX OS) with fixed local checks and no
 language model. It writes `DIR/<date>.md` (default `DIR` is `~/cache/localmodels/digests`), the raw findings in
@@ -269,6 +269,12 @@ language model. It writes `DIR/<date>.md` (default `DIR` is `~/cache/localmodels
 `- [K1,K2] D1 llama.cpp: <finding> (<link>)`, tagged with the workload kinds the source touches. A source whose
 check fails is listed under "Failed sources" and never stops the run; the exit code is 1 only if every network source failed. A fourteenth, local source (D14) adds the newest `localmodels refresh` run; a fifteenth (D15) reports a new llama-cpp-python release on PyPI; a sixteenth (D16) compares the large files of every model in the Hugging Face cache with the Hub's main branch and reports those replaced or removed there (a re-quantised upload under the same name, which D12's new-model check never sees).
 `deploy/localmodels-digest.timer` runs it on the 1st of each month at 07:00 (install steps in the `.service` file).
+
+`deploy/localmodels-models.timer` looks for new models alone every Monday at 07:30 (`digest run --source D12`). A run of
+chosen sources keeps its own last-run time and files (`DIR/<date>-D12.md`, `DIR/.raw/<date>-D12.json`,
+`DIR/.state-D12.json`), so it takes nothing away from the monthly note. In a raw file, `sources.D12.findings` lists each
+model (`text`, `link`), and `sources.D12.failed` is null, or says why the check could not look; the next run then looks
+back to the same time.
 
 ## Monthly llama.cpp refresh
 

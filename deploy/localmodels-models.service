@@ -1,0 +1,14 @@
+# systemd --user unit: one weekly look for new models (see localmodels-models.timer).
+#
+# Install (the timer starts this unit, so only the timer is enabled):
+#   cp deploy/localmodels-models.service deploy/localmodels-models.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now localmodels-models.timer
+# Output: ~/cache/localmodels/digests/<date>-D12.md, .raw/<date>-D12.json and .state-D12.json.
+[Unit]
+Description=localmodels weekly check for new models
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/dev/localmodels/.venv/bin/localmodels digest run --source D12

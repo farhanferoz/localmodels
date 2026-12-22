@@ -7,10 +7,14 @@ llama-cpp-python releases, D24), and D14, a
 local one (no network): the newest ``localmodels refresh`` run.
 
 Output, in the output directory: ``<date>.md`` (the note), ``.raw/<date>.json`` (every finding and failure)
-and ``.state.json`` (what the next run compares with: ETags, versions, the last run time).
+and ``.state.json`` (what the next run compares with: ETags, versions, the last run time). A run of chosen
+sources (``--source D12``, the weekly look for new models) names all three after them (``<date>-D12.md``,
+``.raw/<date>-D12.json``, ``.state-D12.json``), so neither run shortens what the other reports. A second
+run on one day adds to that day's files.
 
 A finding line is ``- [K1,K2] D1 llama.cpp: <one-line finding> (<link>)``; ``rules show`` parses it.
-A source whose check raises is listed under "Failed sources" and never stops the run.
+A source whose check raises is listed under "Failed sources" and never stops the run; its next check looks
+back to where the failed one did.
 """
 
 from __future__ import annotations
@@ -42,11 +46,14 @@ FIRST_RUN_DAYS = 35
 HTTP_TIMEOUT_S = 30
 BROWSER_AGENT = "Mozilla/5.0"
 SHORT_SHA = 7
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+COMMITS_PER_PAGE = 100  # GitHub's largest page
+RELEASES_PER_PAGE = 30  # GitHub's own default page
 
 # What is watched (paths, repositories, keywords, organisations): config.digest_sources().
 LLAMA_REPO = "ggml-org/llama.cpp"
 DEPRECATION = re.compile("deprecat", re.IGNORECASE)
-FORUM_URL = "https://forums.developer.nvidia.com/c/accelerated-computing/dgx-spark-gb10/719.json"
+FORUM_URL = "https://forums.developer.nvidia.com/c/accelerated-computing/dgx-spark-gb10/719.json?order=created&page={page}"
 FORUM_TOPIC_URL = "https://forums.developer.nvidia.com/t/{slug}/{id}"
 SPARK_DOCS = (
     "https://docs.nvidia.com/dgx/dgx-spark/release-notes.html",
@@ -64,7 +71,7 @@ SM121 = "121"
 PLAYBOOK_REPO = "NVIDIA/dgx-spark-playbooks"
 ARENA_REPO = "spark-arena/recipe-registry"
 AWESOME_REPO = "bidual/awesome-dgx-spark"
-HF_LIST_URL = "https://huggingface.co/api/models?author={org}&sort=lastModified&direction=-1&limit=20"
+HF_LIST_URL = "https://huggingface.co/api/models?author={org}&sort=createdAt&direction=-1&limit={limit}"
 HF_MODEL_URL = "https://huggingface.co/api/models/{repo}?blobs=true"  # each file with its LFS SHA-256
 HF_CACHE_PREFIX = "models--"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -176,6 +183,23 @@ class LiveNet:
         return done.stdout
 
 
+def _all_pages(fetch: Callable[[int], list[Any]], first: int, last: Callable[[list[Any]], bool]) -> list[Any]:
+    """The items of every page from number ``first``, up to an empty one or the one ``last`` accepts.
+
+    Raises:
+        ValueError: the list did not end within ``max_pages`` pages; a cut list is never returned as whole.
+    """
+    items: list[Any] = []
+    most = config.digest_sources().max_pages
+    for number in range(first, first + most):
+        page = fetch(number)
+        items += page
+        if not page or last(page):
+            return items
+    msg = f"the list did not end within {most} pages: raise max_pages in digest_sources.toml"
+    raise ValueError(msg)
+
+
 @dataclass
 class Context:
     """What one check gets: the network, the time of the last run, and its own state from the last run."""
@@ -186,12 +210,21 @@ class Context:
 
     def commits(self, repo: str, path: str | None = None) -> list[Any]:
         """The commits of ``repo`` (under ``path``) since the last run."""
-        query = f"since={self.since}&per_page=100" + (f"&path={path}" if path else "")
-        return list(self.net.gh_json(f"repos/{repo}/commits?{query}"))
+        query = f"since={self.since}&per_page={COMMITS_PER_PAGE}" + (f"&path={path}" if path else "")
+        return _all_pages(
+            lambda number: self.net.gh_json(f"repos/{repo}/commits?{query}&page={number}"),
+            1,
+            last=lambda page: len(page) < COMMITS_PER_PAGE,
+        )
 
     def new_releases(self, repo: str) -> list[Any]:
         """The releases of ``repo`` published since the last run."""
-        releases = self.net.gh_json(f"repos/{repo}/releases?per_page=10")
+        query = f"per_page={RELEASES_PER_PAGE}"
+        releases = _all_pages(
+            lambda number: self.net.gh_json(f"repos/{repo}/releases?{query}&page={number}"),
+            1,
+            last=lambda page: (page[-1].get("published_at") or "") <= self.since,
+        )
         return [r for r in releases if (r.get("published_at") or "") > self.since]
 
     def changed(self, key: str, value: str) -> bool:
@@ -350,7 +383,13 @@ def check_spark_docs(ctx: Context) -> list[Finding]:
 
 def check_forum(ctx: Context) -> list[Finding]:
     """D8: new topics of the DGX Spark category whose title matches the keywords."""
-    topics = json.loads(ctx.net.get(FORUM_URL, browser=True))["topic_list"]["topics"]
+    topics = _all_pages(
+        lambda number: json.loads(ctx.net.get(FORUM_URL.format(page=number), browser=True))["topic_list"][
+            "topics"
+        ],
+        0,
+        last=lambda page: page[-1]["created_at"] <= ctx.since,
+    )
     return [
         Finding(t["title"], FORUM_TOPIC_URL.format(slug=t["slug"], id=t["id"]))
         for t in topics
@@ -378,13 +417,38 @@ def check_awesome(ctx: Context) -> list[Finding]:
 
 
 def check_models(ctx: Context) -> list[Finding]:
-    """D12: models created since the last run, by the organisations and in the families we serve."""
-    found = []
+    """D12: models that appeared since the last run, by the organisations and in the families we serve.
+
+    The Hub gives the day a repository was created, not the day it became public, and a release is often
+    created weeks before that. So a model is new when the last run did not see it (its state keeps the names),
+    looking back ``hf_late_publish_days`` before that run; the first run, with no names yet, goes by the
+    creation date.
+
+    Raises:
+        ValueError: an organisation's list ended before the look-back did, or held no model at all (each one
+            watched has some, so an empty answer is a failed look, not a quiet week).
+    """
     watched = config.digest_sources()
+    since = datetime.strptime(ctx.since, TIME_FORMAT).replace(tzinfo=UTC)
+    oldest = (since - timedelta(days=watched.hf_late_publish_days)).strftime(TIME_FORMAT)
+    known: list[str] | None = ctx.mem.get("seen")
+    seen, found = [], []
     for org in watched.hf_orgs:
-        for model in json.loads(ctx.net.get(HF_LIST_URL.format(org=org))):
-            if model.get("createdAt", "") > ctx.since and watched.hf_families.search(model["id"]):
-                found.append(Finding(f"new model {model['id']}", f"https://huggingface.co/{model['id']}"))  # noqa: PERF401
+        models = json.loads(ctx.net.get(HF_LIST_URL.format(org=org, limit=watched.hf_models_per_org)))
+        if not models:
+            msg = f"the Hub lists no model of {org}: check its name in hf_orgs (digest_sources.toml)"
+            raise ValueError(msg)
+        if len(models) == watched.hf_models_per_org and models[-1]["createdAt"] > oldest:
+            msg = f"{org}'s {len(models)} newest models do not reach {oldest}: raise hf_models_per_org"
+            raise ValueError(msg)
+        for model in models:
+            name, created = model["id"], model["createdAt"]
+            if created <= oldest or not watched.hf_families.search(name):
+                continue
+            seen.append(name)
+            if created > ctx.since if known is None else name not in known:
+                found.append(Finding(f"new model {name}", f"https://huggingface.co/{name}"))
+    ctx.mem["seen"] = seen
     return found
 
 
@@ -536,30 +600,60 @@ def format_line(source: Source, finding: Finding) -> str:
 
 @dataclass
 class Outcome:
-    """One source's result: its findings, or why its check failed."""
+    """One source's result: its findings, or why its check failed; and the time it looked back to."""
 
     findings: list[Finding] = field(default_factory=list)
     failed: str | None = None
+    since: str = ""
 
 
-def run_sources(net: Net, state: dict[str, Any], since: str) -> dict[Source, Outcome]:
-    """Check every source; a source that raises is recorded as failed, its stored state left as it was."""
+def run_sources(
+    net: Net, state: dict[str, Any], since: str, sources: tuple[Source, ...] = tuple(SOURCES)
+) -> dict[Source, Outcome]:
+    """Check ``sources``; one that raises is recorded as failed, its stored state left as it was.
+
+    ``state["failed_since"]`` keeps the time a failed source looked back to, for its next check to start from.
+    """
     outcomes: dict[Source, Outcome] = {}
-    for source, spec in SOURCES.items():
-        ctx = Context(net, since, dict(state.get(source, {})))
+    failed_since: dict[str, str] = state.setdefault("failed_since", {})
+    for source in sources:
+        start = failed_since.get(source, since)
+        ctx = Context(net, start, dict(state.get(source, {})))
         try:
-            findings = spec.check(ctx)
+            findings = SOURCES[source].check(ctx)
         except Exception as exc:  # noqa: BLE001  one broken source never stops the run
-            outcomes[source] = Outcome(failed=f"{type(exc).__name__}: {exc}")
+            outcomes[source] = Outcome(failed=f"{type(exc).__name__}: {exc}", since=start)
+            failed_since[source] = start
             continue
-        outcomes[source] = Outcome(findings=findings)
+        outcomes[source] = Outcome(findings=findings, since=start)
         state[source] = ctx.mem
+        failed_since.pop(source, None)
     return outcomes
+
+
+def _add_earlier(raw_path: Path, outcomes: dict[Source, Outcome]) -> None:
+    """Put the findings of the day's earlier run (``raw_path``) before this run's, and its look-back times.
+
+    That run moved the last-run time on, so its findings are in no later run: overwriting would lose them.
+    """
+    if not raw_path.is_file():
+        return
+    earlier = json.loads(raw_path.read_text())
+    for source, outcome in outcomes.items():
+        if (before := earlier["sources"].get(source)) is None:
+            continue
+        found = [Finding(**f) for f in before["findings"]]
+        outcome.findings = found + [f for f in outcome.findings if f not in found]
+        outcome.since = min(outcome.since, before.get("since", outcome.since))
 
 
 def render_note(day: str, since: str, outcomes: dict[Source, Outcome]) -> str:
     """The dated note: finding lines, then quiet sources, then failed sources."""
-    lines = [f"# localmodels digest {day}", "", f"Changes since {since}.", "", "## Findings", ""]
+    lines = [f"# localmodels digest {day}", "", f"Changes since {since}."]
+    further = [f"{s} {SOURCES[s].name} since {o.since}" for s, o in outcomes.items() if "" < o.since < since]
+    if further:
+        lines.append(f"After a failed check, looked back further: {', '.join(further)}.")
+    lines += ["", "## Findings", ""]
     body: list[str] = []
     most = config.digest_sources().max_lines_per_source
     for source, outcome in outcomes.items():
@@ -576,29 +670,37 @@ def render_note(day: str, since: str, outcomes: dict[Source, Outcome]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_digest(net: Net, out_dir: Path, now: datetime) -> int:
-    """Run all sources, write the note, the raw file and the state; exit 1 if every network source failed."""
-    state_path = out_dir / ".state.json"
+def run_digest(net: Net, out_dir: Path, now: datetime, only: frozenset[Source] = frozenset()) -> int:
+    """Run all sources, or ``only`` some; write the note, the raw file and the state those runs share.
+
+    Exit 1 if every network source of the run failed (every source, when it has no network source).
+    """
+    sources = tuple(s for s in SOURCES if not only or s in only)
+    label = "".join(f"-{s}" for s in sources) if only else ""
+    state_path = out_dir / f".state{label}.json"
     state: dict[str, Any] = json.loads(state_path.read_text()) if state_path.is_file() else {}
-    since = state.get("last_run") or (now - timedelta(days=FIRST_RUN_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    outcomes = run_sources(net, state, since)
+    since = state.get("last_run") or (now - timedelta(days=FIRST_RUN_DAYS)).strftime(TIME_FORMAT)
+    outcomes = run_sources(net, state, since, sources)
     day = now.strftime("%Y-%m-%d")
-    state["last_run"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    write_text_atomically(out_dir / f"{day}.md", render_note(day, since, outcomes))
+    state["last_run"] = now.strftime(TIME_FORMAT)
+    note, raw_path = out_dir / f"{day}{label}.md", out_dir / ".raw" / f"{day}{label}.json"
+    _add_earlier(raw_path, outcomes)
+    since = max(o.since for o in outcomes.values())  # a source that failed before looked back further
+    write_text_atomically(note, render_note(day, since, outcomes))
     raw = {"date": day, "since": since, "sources": {s: asdict(o) for s, o in outcomes.items()}}
-    write_text_atomically(out_dir / ".raw" / f"{day}.json", json.dumps(raw, indent=2) + "\n")
+    write_text_atomically(raw_path, json.dumps(raw, indent=2) + "\n")
     write_text_atomically(state_path, json.dumps(state, indent=2, sort_keys=True) + "\n")
     failed = sum(o.failed is not None for o in outcomes.values())
     network = [o for s, o in outcomes.items() if not SOURCES[s].local]
     findings = sum(len(o.findings) for o in outcomes.values())
-    note = out_dir / f"{day}.md"
-    print(f"digest {day}: {findings} findings, {failed} of {len(outcomes)} sources failed -> {note}")  # noqa: T201
-    return EXIT_ERROR if all(o.failed is not None for o in network) else EXIT_OK
+    print(f"digest {day}{label}: {findings} findings, {failed} of {len(outcomes)} sources failed -> {note}")  # noqa: T201
+    judged = network or list(outcomes.values())
+    return EXIT_ERROR if all(o.failed is not None for o in judged) else EXIT_OK
 
 
 def cmd_digest_run(args: argparse.Namespace) -> int:
     """Run the digest against the live sources."""
-    return run_digest(LiveNet(), Path(args.out).expanduser(), datetime.now(UTC))
+    return run_digest(LiveNet(), Path(args.out).expanduser(), datetime.now(UTC), frozenset(args.source))
 
 
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -607,4 +709,12 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     digest_sub = digest_p.add_subparsers(dest="digest_command", required=True)
     run_p = digest_sub.add_parser("run", help="check the sources and write the dated note")
     run_p.add_argument("--out", default=str(DEFAULT_OUT_DIR), help="output directory (default: %(default)s)")
+    run_p.add_argument(
+        "--source",
+        action="append",
+        type=Source,
+        default=[],
+        metavar="D12",
+        help="check this source only (repeatable), with its own files and last-run time (default: all)",
+    )
     run_p.set_defaults(fn=cmd_digest_run)
