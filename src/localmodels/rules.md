@@ -140,3 +140,11 @@ For every kind:
 - Recipe when one does: LoRA rank 16 on Qwen3-4B, sequence 512, batch 4, 30 steps, bf16 against an fp32 master copy;
   steps/s, tokens/s, peak memory; loss at step 30 within 2 % of the reference. Whether peft and trl install here is
   unverified.
+
+## K11 picture generation (a prompt in, or a prompt and a picture; a picture out)
+
+- No measured rule yet, for the engine or for any model.
+- Quality check after a change: the same prompts and seeds, judged by eye against the reference engine's pictures.
+- Recipe: seconds a picture after the load, load time and peak memory, at the size and number of steps the pictures
+  will be used at, with the card to itself, on each engine that runs the model (diffusers is the reference); and the
+  model's distilled few-step variant, when it has one, beside it.

@@ -44,6 +44,7 @@ from localmodels.serving.tune import (
     untuned_message,
 )
 from localmodels.stack import (
+    DEFAULT_MAX_UNTUNED_HOURS,
     UNKNOWN,
     Engine,
     LlamaLayout,
@@ -90,6 +91,7 @@ RETUNE_ENV: Final = (
 )
 RETUNE_ON: Final = "on"
 PYTEST_ENV: Final = "PYTEST_CURRENT_TEST"  # set by pytest while a test runs
+SUBMISSION_CHECK_ENV: Final = "GPUJOBS_CHECK"  # set by slurm's submit.py while it runs a job's ``--check``
 TUNE_CHANGE_ENV: Final = "LOCALMODELS_TUNE_CHANGE"  # the change a tune job was queued for (``retune.py``)
 #: Enabled only after the first real llama.cpp tune has run through slurm (HL5).
 LLAMA_AUTO_RETUNE: Final = False
@@ -658,6 +660,7 @@ def lookup(  # noqa: PLR0913 - the call signature of design 3.1
     if engine is Engine.LLAMA_CPP_PYTHON:
         answer.tune = TuneState.NOT_AVAILABLE
         notes.append(f"{name}: llama-cpp-python has no tune path yet; it runs the caller's default settings.")
+        notes.append(_unmeasured_note(name))
     else:
         report = _from_store(answer, (engine, build, libraries), legacy_path, notes)
 
@@ -930,6 +933,11 @@ def _refused_tune(
         (os.environ.get(TUNING_ENV) == TUNING_ON, TuneState.NOT_NEEDED, ""),  # a tune job's own load
         (retune == RetunePolicy.OFF or switched_off, TuneState.DISABLED, why_off),
         (
+            bool(os.environ.get(SUBMISSION_CHECK_ENV)),
+            TuneState.DISABLED,  # submit.py would refuse the tune, and that would be kept as a failed one
+            "this runs inside a job's submission check, which queues no jobs",
+        ),
+        (
             bool(fields and explicit and fields <= set(explicit)),
             TuneState.NOTHING_TO_TUNE,
             "the caller's explicit settings cover every field a tune sets",
@@ -1055,6 +1063,15 @@ def _from_record(
         notes.append(f"{name}: tuned settings {made}.")
 
 
+def _unmeasured_note(name: str) -> str:
+    """What an answer without a record lets the caller do (D33), so that it does not pass for a go-ahead."""
+    return (
+        f"{name}: not measured on this machine. A quick or throwaway test (up to "
+        f"{DEFAULT_MAX_UNTUNED_HOURS:g} h) can go ahead; before a longer run, or production use, run "
+        "`localmodels settings require`, which asks for a measured record or a written reason."
+    )
+
+
 def _from_rule(answer: SettingsAnswer, notes: list[str], hardware: str) -> None:
     """No record: the rule of the kind if it names this model, else the caller's default. A tune is wanted."""
     name = f"{answer.model.repository} ({answer.kind.value})"
@@ -1075,6 +1092,7 @@ def _from_rule(answer: SettingsAnswer, notes: list[str], hardware: str) -> None:
             f"{name}: rule {answer.rule.id} was measured on {measured}, not on this model; its values "
             f"({_describe(answer.rule.values)}) are not applied."
         )
+    notes.append(_unmeasured_note(name))
 
 
 def stale_records(host: Mapping[str, str], current_build: str | None) -> tuple[list[str], list[str], int]:

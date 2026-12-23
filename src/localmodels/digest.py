@@ -111,9 +111,17 @@ TORCH_KINDS = (
     WorkloadKind.K8,
     WorkloadKind.K9,
     WorkloadKind.K10,
+    WorkloadKind.K11,
 )
 SERVING_KINDS = (WorkloadKind.K1, WorkloadKind.K2)
-MODEL_KINDS = (WorkloadKind.K1, WorkloadKind.K2, WorkloadKind.K4, WorkloadKind.K5, WorkloadKind.K6)
+MODEL_KINDS = (
+    WorkloadKind.K1,
+    WorkloadKind.K2,
+    WorkloadKind.K4,
+    WorkloadKind.K5,
+    WorkloadKind.K6,
+    WorkloadKind.K11,
+)
 
 LINE_RE = re.compile(
     r"^- \[(?P<kinds>K\d+(?:,K\d+)*)\] (?P<source>D\d+) (?P<name>.+?): (?P<text>.*) \((?P<link>.*)\)$"

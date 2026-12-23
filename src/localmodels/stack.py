@@ -103,6 +103,13 @@ class SettingsStatus(StrEnum):
     PINNED = "pinned"  # a study's own copy of an earlier answer, kept whatever the store says now
 
 
+#: The statuses that rest on a measurement of this model on this machine (D2 keeps a stale record in use).
+MEASURED_STATUSES: Final = frozenset({SettingsStatus.TUNED, SettingsStatus.STALE})
+#: An unmeasured model may run this long as a quick or throwaway test (D33; first asked for on 2026-11-19 as
+#: "refuses a GPU job expected over ~1 h"). The default of `settings require --max-untuned-hours`.
+DEFAULT_MAX_UNTUNED_HOURS: Final = 1.0
+
+
 class SettingsSource(StrEnum):
     """Where the settings of an answer came from."""
 

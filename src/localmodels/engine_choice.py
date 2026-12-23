@@ -64,7 +64,7 @@ class ChoiceRule(StrEnum):
     EXPLICIT = "explicit"
     PINNED = "pinned"
     INTERACTIVE_OR_SCORING = "interactive-or-scoring"  # K1, K3: llama.cpp (C3)
-    PYTORCH_KIND = "pytorch-kind"  # K4-K10
+    PYTORCH_KIND = "pytorch-kind"  # K4-K11
     NO_JOB = "no-job"  # K2 without a JobShape
     NO_APPROVAL = "no-approval"
     NO_CURRENT = "no-current"

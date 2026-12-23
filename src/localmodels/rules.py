@@ -309,7 +309,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     rules = subparsers.add_parser("rules", help="the measured rules by workload kind")
     commands = rules.add_subparsers(dest="rules_command", required=True)
     show = commands.add_parser("show", help="print one kind's rules and its newest digest lines")
-    show.add_argument("kind", choices=[k.value for k in WorkloadKind], help="workload kind, K1 to K10")
+    show.add_argument("kind", choices=[k.value for k in WorkloadKind], help="workload kind, K1 to K11")
     show.add_argument("--digests", default=str(DEFAULT_DIGEST_DIR), help="folder of monthly digest notes")
     show.set_defaults(fn=cmd_rules_show)
     check = commands.add_parser(

@@ -1,8 +1,9 @@
-"""`localmodels settings require`: a long GPU job is refused until its model has a measured record here."""
+"""`localmodels settings require`: a long or production job needs a measured record, or a written reason."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import types
 from datetime import UTC, datetime
@@ -89,9 +90,46 @@ def test_a_long_job_on_an_unmeasured_model_is_refused_with_the_tune_to_run_and_l
     gguf = ModelIdentity(repository="example/m-gguf", files=(PinnedFile(path="m.gguf", sha256="0" * 64),))
     refused = tune_gate.require(gguf, WorkloadKind.K1, engine=Engine.LLAMA_CPP, hours=24)
     assert "--revision <revision> --file m.gguf --kind K1" in refused.remedy  # named without its commit
-    assert _require(hours="0.5") == 0  # a short job needs no record
-    assert "ALLOWED" in capsys.readouterr().err
+    assert _require(hours="0.5") == 0  # a short job needs no record, and is told what a longer one needs
+    told = capsys.readouterr().err
+    assert "ALLOWED" in told
+    assert "a longer run, or production use, needs a measured record or a written reason" in told
     assert _log()[-1]["allowed"] is True
+
+
+def test_production_needs_a_record_however_short_and_a_written_reason_stands_in_for_one(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _require("--production", hours="0.1") == 1
+    assert "or, if it cannot be measured first, say why with --reason '<why>'" in capsys.readouterr().err
+    assert _require("--reason", "  ") == 1  # a blank reason is none
+    assert "--reason is empty" in capsys.readouterr().err
+    assert _require("--production", "--reason", "the engine is measured next week", hours="0.1") == 0
+    line = _log()[-1]
+    assert (line["allowed"], line["production"], line["status"], line["written_reason"]) == (
+        True,
+        True,
+        "rule-other-model",  # still logged as unmeasured
+        "the engine is measured next week",
+    )
+    _store(MESMER)
+    assert _require("--production", "--reason", "not needed") == 0
+    assert _log()[-1]["written_reason"] == ""  # the record allowed it, not the reason
+
+
+def test_work_no_tune_here_covers_is_told_how_to_file_a_measurement_and_a_filed_one_allows_it() -> None:
+    pictures = ModelIdentity(repository="example/pictures", revision="a" * 40)
+    for engine in (
+        Engine.SGLANG,
+        Engine.PYTORCH,
+    ):  # the in-process tune compares scores of texts, not pictures
+        refused = tune_gate.require(pictures, WorkloadKind.K11, engine=engine, hours=4)
+        assert not refused.allowed
+        assert f"no tune here measures K11 on {engine.value}: measure it on this machine" in refused.remedy
+        assert "localmodels.settings.adopt" in refused.remedy
+        assert "settings tune" not in refused.remedy
+    _store(pictures, kind=WorkloadKind.K11, engine=Engine.SGLANG)
+    assert tune_gate.require(pictures, WorkloadKind.K11, engine=Engine.SGLANG, hours=4).allowed
 
 
 def test_a_measured_record_allows_the_job_and_a_stale_one_still_does_with_its_staleness_logged() -> None:
@@ -121,22 +159,19 @@ def test_a_rule_or_another_identity_is_not_a_measured_record(capsys: pytest.Capt
     other = MESMER.model_copy(update={"revision": "e" * 40})
     assert _require(model=other) == 1
     assert f"records exist under another identity ({'c' * 40})" in capsys.readouterr().err
+    by_file = MESMER.model_copy(update={"files": (PinnedFile(path="m.safetensors", sha256="0" * 64),)})
+    _store(by_file)  # a project's own tune files its PyTorch model by its files
+    assert tune_gate.require(by_file, WorkloadKind.K6, engine=Engine.PYTORCH, hours=24).allowed
 
 
 def test_a_call_that_can_never_find_a_record_is_refused_naming_what_to_fix(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with_file = MESMER.model_copy(update={"files": (PinnedFile(path="m.gguf", sha256="0" * 64),)})
-    refused = tune_gate.require(with_file, WorkloadKind.K6, engine=Engine.PYTORCH, hours=24)
-    assert "filed by its snapshot" in refused.reason
-    llama = tune_gate.require(MESMER, WorkloadKind.K1, engine=Engine.LLAMA_CPP, hours=0.1)  # even a short job
+    llama = tune_gate.require(
+        MESMER, WorkloadKind.K1, engine=Engine.LLAMA_CPP, hours=24, written_reason="misnamed all the same"
+    )
     assert (llama.allowed, "give --file for each part" in llama.reason) == (False, True)
-    vllm = tune_gate.require(MESMER, WorkloadKind.K2, engine=Engine.VLLM, hours=24)
-    assert "vllm has no tune here" in vllm.reason
-    with pytest.raises(SystemExit):
-        cli.main(["settings", "require", "--model", "m", "--revision", "c" * 40, "--kind", "K2",
-                  "--engine", "vllm", "--hours", "24"])  # fmt: skip
-    assert len(_log()) == 3  # every decision is logged, the parser's refusal is not a decision
+    assert len(_log()) == 1  # every decision is logged
 
     def broken(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("store unreadable")
@@ -173,6 +208,35 @@ def test_a_hidden_gpu_is_named_instead_of_looking_up_a_cpu_record(
     err = capsys.readouterr().err
     assert "this host has no GPU, so no record of the job's GPU can be found here" in err
     assert "the machine whose GPU the job will use" in err
+
+
+def test_a_submission_check_which_hides_the_gpu_still_finds_the_record_and_queues_no_tune(
+    slurm: Slurm,  # noqa: F811 - the fixture imported above
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def visible() -> HardwareReport:
+        return CPU if os.environ.get("CUDA_VISIBLE_DEVICES") == "" else GPU
+
+    monkeypatch.setattr(tune_gate, "inspect_hardware", visible)
+    monkeypatch.setattr(settings, "inspect_hardware", visible)
+    driver = tmp_path / "version"
+    driver.write_text("NVRM version")
+    monkeypatch.setattr(tune_gate, "DRIVER_FILES", (driver,))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")  # as submit.py runs a --check
+    monkeypatch.setenv(settings.SUBMISSION_CHECK_ENV, "1")
+    texts = str(tmp_path / "texts.jsonl")
+    loader = ["--project", "p", "--loader", "fake_gate_project:model", "--entry", "m", "--texts", texts]
+    assert _require(*loader) == 1
+    assert "(automatic tune: disabled)" in capsys.readouterr().err
+    assert (
+        slurm.submissions() == []
+    )  # submit.py refuses one from a check, and that would count as a failed tune
+    _store(MESMER)
+    assert _require() == 0
+    assert _log()[-1]["status"] == "tuned"
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == ""  # hidden again for whatever the check runs next
 
 
 def test_with_the_loader_given_the_check_queues_the_tune_and_names_its_job(

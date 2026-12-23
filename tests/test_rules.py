@@ -36,9 +36,9 @@ def test_every_kind_has_a_section_and_an_unknown_kind_is_refused(capsys: pytest.
     assert all(f"\n## {kind.value} " in text for kind in WorkloadKind)
     assert all(StampKey.MODEL in stamp for _kind, stamp in stamps(text))  # each rule names its models
     with pytest.raises(SystemExit) as exc:
-        main(["rules", "show", "K11"])
+        main(["rules", "show", "K12"])
     assert exc.value.code != 0
-    assert "K10" in capsys.readouterr().err
+    assert "K11" in capsys.readouterr().err
 
 
 STAMPED = """\

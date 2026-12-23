@@ -83,3 +83,4 @@ class WorkloadKind(StrEnum):
     K8 = "K8"  # training, small models from scratch
     K9 = "K9"  # training, larger models and heads on frozen encoders
     K10 = "K10"  # fine-tuning
+    K11 = "K11"  # picture generation

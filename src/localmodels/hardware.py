@@ -21,6 +21,7 @@ import re
 import shutil
 import struct
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,7 +31,7 @@ from .enums import DeviceTier, DeviceType
 from .params import classify_tier
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 _GIB = 1024**3
 _FALLBACK_MEMORY_GB = 8.0  # declared when system RAM cannot be measured
@@ -59,6 +60,25 @@ def _parse_device(override: str) -> DeviceType:
 
 _UUID_PREFIXES = ("GPU-", "MIG-")
 _CUDA_INDEX = re.compile(r"\+?\d+")
+
+
+#: The variables that hide or renumber a host's GPUs for one process (CUDA's, HIP's and ROCr's).
+_VISIBILITY_VARS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+
+
+@contextmanager
+def ignoring_visibility() -> Iterator[None]:
+    """Within the block the probes report the host's GPUs, also those the visibility variables hide here.
+
+    For a question about the machine rather than this process, such as which GPU a job queued from here will
+    get. It changes the process's environment until the block ends, so load no model inside it. A GPU withheld
+    by slurm's device cgroup stays unseen.
+    """
+    hidden = {name: os.environ.pop(name) for name in _VISIBILITY_VARS if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(hidden)
 
 
 def _cuda_gpu(ordinal: int) -> str | None:

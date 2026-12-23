@@ -1,12 +1,13 @@
-"""`localmodels settings require`: refuse a long GPU job whose model has no measured settings on this machine.
+"""`localmodels settings require`: a long or production GPU job needs measured settings, or a written reason.
 
-A project calls it before submitting a GPU job (design
-docs/research/in-process-tune-design-2026-11-20.md, section 2.7). A job expected to run no longer than
-``--max-untuned-hours`` is allowed as it is. A longer one is allowed when ``settings.lookup`` answers from a
-record of this machine: tuned, or stale, which D2 keeps in use until its confirm tune lands. It is refused
-when only a rule or the caller's default applies, and the refusal names the tune to run, or the tune job
-``lookup`` queued when the caller gave the loader's flags. Every decision, allows included, is one line on
-stderr and one JSON line in ``<state>/settings/gate.jsonl``.
+A project calls it before submitting a GPU job, best as the job's ``submit.py --check`` (design
+docs/research/in-process-tune-design-2026-11-20.md, section 2.7; D33). A quick or throwaway test, expected to
+run no longer than ``--max-untuned-hours``, goes ahead and is told what a longer run needs. A longer job, or
+one marked ``--production`` however short, is allowed when ``settings.lookup`` answers from a record of this
+machine: tuned, or stale, which D2 keeps in use until its confirm tune lands. Without one it needs
+``--reason``, which is kept in the log. The refusal names the tune to run, the tune job ``lookup`` queued when
+the caller gave the loader's flags, or, for work no tune here covers, how to record a measurement. Every
+decision, allows included, is one line on stderr and one JSON line in ``<state>/settings/gate.jsonl``.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
@@ -21,9 +23,11 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from pydantic import BaseModel, ConfigDict, Field
 
 from localmodels.enums import DeviceType, WorkloadKind
-from localmodels.hardware import inspect_hardware
+from localmodels.hardware import ignoring_visibility, inspect_hardware
 from localmodels.stack import (
     AMDGPU_VERSION_FILE,
+    DEFAULT_MAX_UNTUNED_HOURS,
+    MEASURED_STATUSES,
     NVIDIA_VERSION_FILE,
     Engine,
     SettingsStatus,
@@ -33,23 +37,31 @@ from localmodels.stack import (
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Iterator
 
     from localmodels.hardware import HardwareReport
     from localmodels.settings import ModelIdentity, SettingsAnswer, TuneRecipe
 
-#: owner-approved request of 2026-11-19: "refuses a GPU job expected over ~1 h"; a flag's default
-DEFAULT_MAX_UNTUNED_HOURS: Final = 1.0
 GATE_LOG: Final = "gate.jsonl"  # in the settings store, beside the records
-#: the engines a record can be measured for here: this package's in-process tune and llama_tune
-GATE_ENGINES: Final = (Engine.PYTORCH, Engine.LLAMA_CPP)
-LLAMA_TUNE_KINDS: Final = (
-    WorkloadKind.K1,
-    WorkloadKind.K2,
-    WorkloadKind.K3,
-)  # what llama_tune's --kind accepts
+#: What this package's own tunes measure. llama_tune's --kind takes K1-K3; the in-process tune sends a model
+#: texts and compares scores, so it covers no speech (K7), training (K8-K10) or pictures (K11).
+TUNED_KINDS: Final = {
+    Engine.LLAMA_CPP: (WorkloadKind.K1, WorkloadKind.K2, WorkloadKind.K3),
+    Engine.PYTORCH: (
+        WorkloadKind.K1,
+        WorkloadKind.K2,
+        WorkloadKind.K3,
+        WorkloadKind.K4,
+        WorkloadKind.K5,
+        WorkloadKind.K6,
+    ),
+}
+#: Said with every refusal for want of a record (D33): the owner's other way through the process.
+OR_REASON: Final = (
+    "or, if it cannot be measured first, say why with --reason '<why>', which is kept in the log"
+)
 #: files that exist only on a host with a GPU driver loaded (``stack``'s driver readings)
 DRIVER_FILES: Final = (NVIDIA_VERSION_FILE, AMDGPU_VERSION_FILE)
-_ALLOWING: Final = frozenset({SettingsStatus.TUNED, SettingsStatus.STALE})
 _JOB_QUEUED: Final = frozenset({TuneState.QUEUED, TuneState.ALREADY_QUEUED})
 
 
@@ -67,12 +79,35 @@ class GateDecision(BaseModel):
     stale: list[str] = Field(default_factory=list)
     tune: TuneState | None = None
     tune_detail: str | None = None
+    written_reason: str = ""  # the caller's, when it is what allowed the job
+
+
+class _Asked(NamedTuple):
+    """The job the check was asked about."""
+
+    model: ModelIdentity
+    kind: WorkloadKind
+    engine: Engine
+    hours: float
+    max_untuned_hours: float
+    production: bool
+    written_reason: str
+
+    @property
+    def quick(self) -> bool:
+        """Whether it is a quick or throwaway test, which needs no record."""
+        return not self.production and self.hours <= self.max_untuned_hours
 
 
 def _tune_command(model: ModelIdentity, kind: WorkloadKind, engine: Engine, recipe: TuneRecipe | None) -> str:
-    """The command that measures ``model`` here: the recipe's, else the tune's with placeholders to fill."""
+    """The command that measures ``model`` here: the recipe's, else the tune's with placeholders to fill.
+
+    "" when no tune in this package measures that kind on that engine.
+    """
     if recipe is not None:
         return shlex.join(recipe.command)
+    if kind not in TUNED_KINDS.get(engine, ()):
+        return ""
     revision = model.revision or "<revision>"  # a file-set identity may be named without its commit
     if engine is Engine.LLAMA_CPP:
         files = " ".join(f"--file {shlex.quote(f.path)}" for f in model.files)
@@ -87,20 +122,35 @@ def _tune_command(model: ModelIdentity, kind: WorkloadKind, engine: Engine, reci
     )
 
 
-def _shape_problem(model: ModelIdentity, kind: WorkloadKind, engine: Engine) -> str:
-    """Why this identity, kind and engine can never have a record the tunes write here; "" when they can."""
-    if engine not in GATE_ENGINES:
-        names = ", ".join(e.value for e in GATE_ENGINES)
-        return (
-            f"{engine.value} has no tune here, so no record can be measured for it; the check covers {names}"
-        )
-    if engine is Engine.PYTORCH and model.files:
-        return "an in-process model's records are filed by its snapshot: give --revision without --file"
+def _identity_problem(model: ModelIdentity, engine: Engine) -> str:
+    """Why no tune files a record under this identity for ``engine``; "" when one may.
+
+    A PyTorch record is under the snapshot (the in-process tune's) or under files (a project's own tune), so
+    neither is a misnamed call; ``_why_refused`` names the other identity when it holds the record.
+    """
     if engine is Engine.LLAMA_CPP and not model.files:
         return "a llama.cpp model's records are filed by its files: give --file for each part"
-    if engine is Engine.LLAMA_CPP and kind not in LLAMA_TUNE_KINDS:
-        return f"llama_tune measures {', '.join(k.value for k in LLAMA_TUNE_KINDS)} only, not {kind.value}"
     return ""
+
+
+def _driver_file() -> str:
+    """The file that shows this host has a GPU driver loaded; "" without one."""
+    return next((str(path) for path in DRIVER_FILES if path.exists()), "")
+
+
+@contextmanager
+def _job_gpu() -> Iterator[HardwareReport]:
+    """The GPU the job will get, for the block and every probe in it.
+
+    ``submit.py`` runs a job's ``--check`` with the GPU hidden by the visibility variables, and the job itself
+    gets the GPU; so on a host with a GPU the variables are ignored when they leave this process none.
+    """
+    report = inspect_hardware()
+    if report.device is DeviceType.CPU and _driver_file():
+        with ignoring_visibility():
+            yield inspect_hardware()
+    else:
+        yield report
 
 
 class _NoGpu(NamedTuple):
@@ -111,12 +161,12 @@ class _NoGpu(NamedTuple):
 def _no_gpu(report: HardwareReport) -> _NoGpu | None:
     """Why this process can find no record of the job's GPU, and the remedy; None when it sees a GPU.
 
-    A GPU hidden from this process (a CPU-only slurm job) and a host without one are told apart by a driver's
-    file, which neither the device cgroup nor ``CUDA_VISIBLE_DEVICES`` hides.
+    A GPU withheld from this process (by a CPU-only slurm job's device cgroup) and a host without one are told
+    apart by a driver's file, which neither the device cgroup nor ``CUDA_VISIBLE_DEVICES`` hides.
     """
     if report.device is not DeviceType.CPU:
         return None
-    if driver := next((str(path) for path in DRIVER_FILES if path.exists()), ""):
+    if driver := _driver_file():
         return _NoGpu(
             f"this process sees no GPU though the host has one ({driver}), so no GPU record can be found",
             "run the check where the job's GPU is visible: the submitting shell, not a CPU-only job",
@@ -160,34 +210,53 @@ def _remedy(answer: SettingsAnswer, command: str) -> str:
             return f"wait for the tune, slurm job {detail}, to end; then submit again"
         # retune.py: another process is submitting the tune right now; a second one by hand would duplicate it
         return "another process is queuing the tune now: run the check again in a minute for its slurm job id"
+    if not command:
+        return (
+            f"no tune here measures {answer.kind.value} on {answer.engine.value}: measure it on this machine "
+            "through slurm (time, peak memory, and its output against a reference) and file the result with "
+            f"localmodels.settings.adopt; {OR_REASON}"
+        )
     why = f" (automatic tune: {answer.tune.value}{f', {detail}' if detail else ''})"
-    return f"run the tune on this machine, through slurm with --gpu: {command}{why}"
+    return f"run the tune on this machine, through slurm with --gpu: {command}{why}; {OR_REASON}"
 
 
-def _decide(
-    model: ModelIdentity,
-    kind: WorkloadKind,
-    engine: Engine,
-    hours: float,
-    max_untuned_hours: float,
-    recipe: TuneRecipe | None,
-) -> tuple[GateDecision, SettingsAnswer | None]:
+def _decide(asked: _Asked, recipe: TuneRecipe | None) -> tuple[GateDecision, SettingsAnswer | None]:
     """The decision, and the lookup answer it was made from (None when no lookup was needed)."""
+    if asked.quick:
+        reason = (
+            f"expected {asked.hours:g} h, at most {asked.max_untuned_hours:g} h: go ahead as a quick or "
+            "throwaway test; a longer run, or production use, needs a measured record or a written reason"
+        )
+        return GateDecision(allowed=True, reason=reason), None
+    if problem := _identity_problem(asked.model, asked.engine):
+        return GateDecision(allowed=False, reason=problem, remedy="fix the call"), None
+    decision, answer = _by_record(asked, recipe)
+    if decision.allowed or not asked.written_reason:
+        return decision, answer
+    accepted = {
+        "allowed": True,
+        "reason": f"{decision.reason}; written reason: {asked.written_reason}",
+        "remedy": "",
+        "written_reason": asked.written_reason,
+    }
+    return decision.model_copy(update=accepted), answer
+
+
+def _by_record(asked: _Asked, recipe: TuneRecipe | None) -> tuple[GateDecision, SettingsAnswer | None]:
+    """The decision by the settings store alone, whatever reason the caller wrote."""
     from localmodels import settings  # noqa: PLC0415 - the lookup's module, loaded by the check
     from localmodels.serving.server import library_versions  # noqa: PLC0415
     from localmodels.serving.tune import hardware_key  # noqa: PLC0415
 
-    if problem := _shape_problem(model, kind, engine):
-        return GateDecision(allowed=False, reason=problem, remedy="fix the call"), None
-    if hours <= max_untuned_hours:
-        reason = f"expected {hours:g} h, at most {max_untuned_hours:g} h: no measured record is needed"
-        return GateDecision(allowed=True, reason=reason), None
-    report = inspect_hardware()
-    hardware = hardware_key(report)
-    if no_gpu := _no_gpu(report):
-        refused = GateDecision(allowed=False, reason=no_gpu.reason, remedy=no_gpu.remedy, hardware=hardware)
-        return refused, None
-    answer = settings.lookup(model, kind, engine=engine, libraries=library_versions(), recipe=recipe)
+    model, kind, engine = asked.model, asked.kind, asked.engine
+    with _job_gpu() as report:
+        hardware = hardware_key(report)
+        if no_gpu := _no_gpu(report):
+            refused = GateDecision(
+                allowed=False, reason=no_gpu.reason, remedy=no_gpu.remedy, hardware=hardware
+            )
+            return refused, None
+        answer = settings.lookup(model, kind, engine=engine, libraries=library_versions(), recipe=recipe)
     record_id = f"{answer.record.path}@{answer.record.measured_at.isoformat()}" if answer.record else None
     common: dict[str, Any] = {
         "hardware": hardware,
@@ -197,7 +266,7 @@ def _decide(
         "tune": answer.tune,
         "tune_detail": answer.tune_detail,
     }
-    if answer.status in _ALLOWING:
+    if answer.status in MEASURED_STATUSES:
         stale = (
             f"; stale ({'; '.join(answer.stale)}), its confirm tune: {answer.tune.value}"
             if answer.stale
@@ -234,25 +303,18 @@ def _log(decision: GateDecision, asked: dict[str, Any], answer: SettingsAnswer |
         sys.stderr.write(f"settings require: the decision is not in {path}: {exc}; fix the settings store\n")
 
 
-def _logged(
-    decision: GateDecision,
-    answer: SettingsAnswer | None,
-    model: ModelIdentity,
-    kind: WorkloadKind,
-    engine: Engine,
-    hours: float,
-    max_untuned_hours: float,
-) -> GateDecision:
+def _logged(decision: GateDecision, answer: SettingsAnswer | None, asked: _Asked) -> GateDecision:
     """``decision``, after logging it with what was asked."""
-    asked = {
-        "model": model.repository,
-        "model_key": model.key,
-        "kind": kind.value,
-        "engine": engine.value,
-        "hours": hours,
-        "max_untuned_hours": max_untuned_hours,
+    line = {
+        "model": asked.model.repository,
+        "model_key": asked.model.key,
+        "kind": asked.kind.value,
+        "engine": asked.engine.value,
+        "hours": asked.hours,
+        "max_untuned_hours": asked.max_untuned_hours,
+        "production": asked.production,
     }
-    _log(decision, asked, answer)
+    _log(decision, line, answer)
     return decision
 
 
@@ -263,21 +325,26 @@ def require(
     engine: Engine,
     hours: float,
     max_untuned_hours: float = DEFAULT_MAX_UNTUNED_HOURS,
+    production: bool = False,
+    written_reason: str = "",
     recipe: TuneRecipe | None = None,
 ) -> GateDecision:
     """Whether a GPU job expected to run ``hours`` may load ``model`` for ``kind`` work here; it never raises.
 
-    ``recipe`` (the project's tune, ``inprocess_tune.in_process_recipe``) lets ``lookup`` queue a tune that is
-    due (D2) and is the command a refusal names. The decision is logged, allows included; a check that fails
-    is a logged refusal naming the error, so a project's submit script gets a decision, not a traceback.
+    A quick test (``max_untuned_hours`` at most) always may. A longer job, or any ``production`` one, needs a
+    measured record or a ``written_reason`` (D33). ``recipe`` (the project's tune,
+    ``inprocess_tune.in_process_recipe``) lets ``lookup`` queue a tune that is due (D2) and is the command a
+    refusal names. The decision is logged, allows included; a check that fails is a logged refusal naming the
+    error, so a project's submit script gets a decision, not a traceback.
     """
+    asked = _Asked(model, kind, engine, hours, max_untuned_hours, production, written_reason.strip())
     try:
-        decision, answer = _decide(model, kind, engine, hours, max_untuned_hours, recipe)
+        decision, answer = _decide(asked, recipe)
     except Exception as exc:  # noqa: BLE001 - a guard decides; an error it cannot settle refuses the job
         reason = f"the check failed: {type(exc).__name__}: {exc}"
         decision = GateDecision(allowed=False, reason=reason, remedy="fix the error, then check again")
         answer = None
-    return _logged(decision, answer, model, kind, engine, hours, max_untuned_hours)
+    return _logged(decision, answer, asked)
 
 
 def cmd_settings_require(args: argparse.Namespace) -> int:
@@ -295,9 +362,14 @@ def cmd_settings_require(args: argparse.Namespace) -> int:
     except ValueError as exc:
         sys.stderr.write(f"settings require: cannot identify the model (give --revision or --file): {exc}\n")
         return 1
+    if args.reason is not None and not args.reason.strip():
+        sys.stderr.write("settings require: --reason is empty; say why the model cannot be measured first\n")
+        return 1
     kind, engine = WorkloadKind(args.kind), Engine(args.engine)
+    written = (args.reason or "").strip()
+    asked = _Asked(model, kind, engine, args.hours, args.max_untuned_hours, args.production, written)
     recipe = None
-    if all(loader_flags) and engine is Engine.PYTORCH and args.hours > args.max_untuned_hours:
+    if all(loader_flags) and engine is Engine.PYTORCH and not asked.quick:
         try:
             recipe = _recipe(args, model, kind)
         except Exception as exc:  # noqa: BLE001 - the project's own loader code; any failure is a logged refusal
@@ -305,10 +377,17 @@ def cmd_settings_require(args: argparse.Namespace) -> int:
             reason = f"the loader {args.loader} gave no declaration for {args.entry}: {failure}"
             remedy = "fix --loader or --entry: the factory must import and declare the entry"
             refused = GateDecision(allowed=False, reason=reason, remedy=remedy)
-            _logged(refused, None, model, kind, engine, args.hours, args.max_untuned_hours)
+            _logged(refused, None, asked)
             return 1
     decision = require(
-        model, kind, engine=engine, hours=args.hours, max_untuned_hours=args.max_untuned_hours, recipe=recipe
+        model,
+        kind,
+        engine=engine,
+        hours=args.hours,
+        max_untuned_hours=args.max_untuned_hours,
+        production=args.production,
+        written_reason=written,
+        recipe=recipe,
     )
     return 0 if decision.allowed else 1
 
@@ -333,20 +412,30 @@ def _recipe(args: argparse.Namespace, model: ModelIdentity, kind: WorkloadKind) 
 
 def register_require(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Add `settings require` to the `settings` group."""
-    p = commands.add_parser("require", help="refuse a long GPU job whose model has no measured settings here")
+    p = commands.add_parser(
+        "require", help="a long or production GPU job needs measured settings, or a reason"
+    )
     p.add_argument("--model", required=True, help="Hugging Face repository id")
     p.add_argument("--revision", default=None, help="the model's 40-character commit")
     p.add_argument(
         "--file", action="append", help="a GGUF file of a llama.cpp model (repeat for split parts)"
     )
     p.add_argument("--kind", required=True, choices=[k.value for k in WorkloadKind])
-    p.add_argument("--engine", required=True, choices=[e.value for e in GATE_ENGINES])
+    p.add_argument("--engine", required=True, choices=[e.value for e in Engine])
     p.add_argument("--hours", type=float, required=True, help="the job's expected run time, in hours")
     p.add_argument(
         "--max-untuned-hours",
         type=float,
         default=DEFAULT_MAX_UNTUNED_HOURS,
-        help="a job expected to run no longer needs no measured record",
+        help="a quick or throwaway test, expected to run no longer, needs no measured record",
+    )
+    p.add_argument(
+        "--production",
+        action="store_true",
+        help="the settings go into production: a record or a reason is needed however short the job",
+    )
+    p.add_argument(
+        "--reason", default=None, help="why the job runs without a measured record; kept in the log"
     )
     p.add_argument("--project", default=None, help="with --loader, --entry and --texts: the in-process tune")
     p.add_argument("--loader", default=None, help="MODULE:ATTRIBUTE of the project's loader factory")

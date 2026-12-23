@@ -309,6 +309,8 @@ def test_the_fallback_order_of_design_3_4(
         assert answer.rule is not None
         assert answer.rule.values.dtype == expect["not_applied"]
     assert all(any(text in note for note in answer.notes) for text in expect.get("notes", []))
+    told = any("A quick or throwaway test (up to 1 h) can go ahead" in note for note in answer.notes)
+    assert told is (answer.record is None)  # an unmeasured answer never passes for a go-ahead
     assert (answer.record is None) == (answer.source is not SettingsSource.RECORD)
 
 

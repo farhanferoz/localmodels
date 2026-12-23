@@ -215,6 +215,16 @@ ones the record names. The store is never a reason for a load to fail: a bad or 
 (`answer.announce(log)`). The module is imported on demand; `import localmodels` does not load it.
 `localmodels settings show --model REPO --revision REV --kind K6` (or `--file NAME`) prints one answer and loads nothing; `settings check` lists the
 stored records that are stale on this host and exits 1 when any is.
+
+An answer without a record says so: a quick or throwaway test (up to 1 h) can go ahead, while a longer run, or production use, first
+passes `localmodels settings require --model REPO --revision REV --kind K6 --engine pytorch --hours 4 [--production] [--reason TEXT]`.
+It exits 0 for a quick test, for a model with a record here (a stale one included), and for a job whose `--reason` says why the model
+cannot be measured first; `--production` asks for a record or a reason however short the job is. Otherwise it exits 1 and names the tune
+to run or, for work no tune here covers (pictures, speech, training, a container engine), how to file your own measurement
+(`localmodels.settings.adopt`). Each decision is a line in `~/.local/state/localmodels/settings/gate.jsonl`. It works as the
+`--check` of slurm's `submit.py` and `urgent.py` (one command: a job with a check of its own calls it from that script), although a
+check runs with the GPU hidden; from a check it queues no tune.
+
 A study that must not change mid-way passes `pin=Path("study/settings-pin.json")` to `lookup`: the first lookup of each model,
 kind and engine writes its answer into that file, later lookups return it as `pinned` whatever the store says now (`explicit=`
 still wins, a pinned answer queues no tune, and the stamp keeps the status the pinned settings had); a pin file that cannot be
