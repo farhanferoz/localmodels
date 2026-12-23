@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from localmodels.settings import ModelIdentity, TuneRecipe
 
 SUBMIT_ENV: Final = "LOCALMODELS_SUBMIT"
+SUBMISSION_CHECK_ENV: Final = "GPUJOBS_CHECK"  # set by ``submit.py`` while it runs a job's ``--check``
 DEFAULT_SUBMIT: Final = Path("~/dev/turing/preflight/slurm/submit.py")
 SYSTEM_PYTHON: Final = Path(
     "/usr/bin/python3"
@@ -480,9 +481,14 @@ def _claim(path: Path, claim: Pending, change: _Change, stale: list[str]) -> Out
     found = _existing(path, stale, claim.at, queue)
     if found.outcome is not None:
         return found.outcome
+    if found.since is not None and (
+        (earlier := _earlier_job(path, claim, change, found.since, queue)) is not None
+    ):
+        return earlier
+    if os.environ.get(SUBMISSION_CHECK_ENV):  # submit.py would refuse it, and that would be kept as a failure
+        note = "this runs inside a job's submission check, which queues no jobs"
+        return Outcome(TuneState.DISABLED, "inside a submission check", note)
     if found.since is not None:
-        if (earlier := _earlier_job(path, claim, change, found.since, queue)) is not None:
-            return earlier
         path.unlink(missing_ok=True)
     max_live = config.job_settings().retune.max_live_tunes
     if _live_count(path.parent, claim.at, queue) >= max_live:

@@ -105,6 +105,7 @@ from localmodels.settings import (
 )
 from localmodels.settings import _pick as newest_record
 from localmodels.stack import (
+    TUNED_KINDS,
     Engine,
     Settings,
     SettingsSource,
@@ -1585,7 +1586,7 @@ def build_parser() -> argparse.ArgumentParser:
     add(
         "--kind",
         required=True,
-        choices=[k.value for k in (WorkloadKind.K1, WorkloadKind.K2, WorkloadKind.K3)],
+        choices=[k.value for k in TUNED_KINDS[Engine.LLAMA_CPP]],
     )
     add(
         "--role",

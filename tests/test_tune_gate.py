@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from localmodels import cli, settings, tune_gate
+from localmodels import cli, retune, settings, tune_gate
 from localmodels.enums import DeviceTier, DeviceType, Precision, WorkloadKind
 from localmodels.hardware import HardwareReport
 from localmodels.pinned import PinnedFile
@@ -30,6 +30,7 @@ CPU = HardwareReport(
     platform="linux", arch="aarch64", device=DeviceType.CPU, device_name="CPU", total_memory_gb=122.0,
     tier=DeviceTier.SLOW_CPU,
 )  # fmt: skip
+HIDING = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")  # what submit.py empties for a --check
 DECLARATION = LoaderDeclaration(
     dtypes=(Precision.BFLOAT16,),
     options={"int8_weights": (False, True)},
@@ -102,8 +103,8 @@ def test_production_needs_a_record_however_short_and_a_written_reason_stands_in_
 ) -> None:
     assert _require("--production", hours="0.1") == 1
     assert "or, if it cannot be measured first, say why with --reason '<why>'" in capsys.readouterr().err
-    assert _require("--reason", "  ") == 1  # a blank reason is none
-    assert "--reason is empty" in capsys.readouterr().err
+    assert _require("--reason", "  ") == 1  # a blank reason, as from an unset shell variable, is none
+    assert _require("--reason", "  ", hours="0.5") == 0  # and does not stop a quick test
     assert _require("--production", "--reason", "the engine is measured next week", hours="0.1") == 0
     line = _log()[-1]
     assert (line["allowed"], line["production"], line["status"], line["written_reason"]) == (
@@ -115,6 +116,31 @@ def test_production_needs_a_record_however_short_and_a_written_reason_stands_in_
     _store(MESMER)
     assert _require("--production", "--reason", "not needed") == 0
     assert _log()[-1]["written_reason"] == ""  # the record allowed it, not the reason
+
+
+@pytest.mark.parametrize(
+    ("flags", "hours", "why"),
+    [
+        pytest.param(
+            ["--max-untuned-hours", "100"], "48", "no measured record", id="the limit is not raised"
+        ),
+        pytest.param(["--max-untuned-hours", "0.1"], "0.5", "no measured record", id="the limit is lowered"),
+        pytest.param([], "-5", "above 0 h", id="negative hours"),
+        pytest.param([], "nan", "above 0 h", id="hours that are no number"),
+        pytest.param(["--reason", "x"], "0", "above 0 h", id="a reason does not make up for a wrong call"),
+    ],
+)
+def test_no_figure_of_the_call_makes_a_long_job_a_quick_test(flags: list[str], hours: str, why: str) -> None:
+    assert _require(*flags, hours=hours) == 1
+    assert why in _log()[-1]["reason"]
+
+
+def test_a_model_named_without_its_revision_may_be_tried_and_is_refused_for_more_in_the_log() -> None:
+    flags = ["settings", "require", "--model", "example/m", "--kind", "K6", "--engine", "pytorch"]
+    assert cli.main([*flags, "--hours", "0.1"]) == 0
+    assert cli.main([*flags, "--hours", "4", "--reason", "x"]) == 1
+    assert "cannot identify the model" in _log()[-1]["reason"]
+    assert _log()[-1]["remedy"] == "give --revision or --file"
 
 
 def test_work_no_tune_here_covers_is_told_how_to_file_a_measurement_and_a_filed_one_allows_it() -> None:
@@ -130,6 +156,13 @@ def test_work_no_tune_here_covers_is_told_how_to_file_a_measurement_and_a_filed_
         assert "settings tune" not in refused.remedy
     _store(pictures, kind=WorkloadKind.K11, engine=Engine.SGLANG)
     assert tune_gate.require(pictures, WorkloadKind.K11, engine=Engine.SGLANG, hours=4).allowed
+    gguf = ModelIdentity(repository="example/m-gguf", files=(PinnedFile(path="m.gguf", sha256="0" * 64),))
+    in_process = {"engine": Engine.LLAMA_CPP_PYTHON, "hours": 4.0}
+    for unlike in (Engine.LLAMA_CPP, None):  # llama-server's record, and one that names no engine
+        _store(gguf, kind=WorkloadKind.K1, engine=unlike)
+        assert not tune_gate.require(gguf, WorkloadKind.K1, **in_process).allowed
+    _store(gguf, kind=WorkloadKind.K1, engine=Engine.LLAMA_CPP_PYTHON)
+    assert tune_gate.require(gguf, WorkloadKind.K1, **in_process).allowed
 
 
 def test_a_measured_record_allows_the_job_and_a_stale_one_still_does_with_its_staleness_logged() -> None:
@@ -217,26 +250,34 @@ def test_a_submission_check_which_hides_the_gpu_still_finds_the_record_and_queue
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     def visible() -> HardwareReport:
-        return CPU if os.environ.get("CUDA_VISIBLE_DEVICES") == "" else GPU
+        return CPU if "" in (os.environ.get(name) for name in HIDING) else GPU
 
     monkeypatch.setattr(tune_gate, "inspect_hardware", visible)
     monkeypatch.setattr(settings, "inspect_hardware", visible)
     driver = tmp_path / "version"
     driver.write_text("NVRM version")
     monkeypatch.setattr(tune_gate, "DRIVER_FILES", (driver,))
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")  # as submit.py runs a --check
-    monkeypatch.setenv(settings.SUBMISSION_CHECK_ENV, "1")
+    for name in HIDING:  # as submit.py runs a --check
+        monkeypatch.setenv(name, "")
+    monkeypatch.setenv(retune.SUBMISSION_CHECK_ENV, "1")
     texts = str(tmp_path / "texts.jsonl")
     loader = ["--project", "p", "--loader", "fake_gate_project:model", "--entry", "m", "--texts", texts]
     assert _require(*loader) == 1
-    assert "(automatic tune: disabled)" in capsys.readouterr().err
+    assert "(automatic tune: disabled, inside a submission check)" in capsys.readouterr().err
     assert (
         slurm.submissions() == []
     )  # submit.py refuses one from a check, and that would count as a failed tune
+    monkeypatch.delenv(retune.SUBMISSION_CHECK_ENV)
+    assert _require(*loader) == 1  # outside a check it is queued: the check left no failure behind
+    slurm.live("101")
+    monkeypatch.setenv(retune.SUBMISSION_CHECK_ENV, "1")
+    capsys.readouterr()
+    assert _require(*loader) == 1
+    assert "wait for the tune, slurm job 101, to end" in capsys.readouterr().err  # not run by hand beside it
     _store(MESMER)
     assert _require() == 0
     assert _log()[-1]["status"] == "tuned"
-    assert os.environ["CUDA_VISIBLE_DEVICES"] == ""  # hidden again for whatever the check runs next
+    assert [os.environ[name] for name in HIDING] == ["", ""]  # hidden again for what the check runs next
 
 
 def test_with_the_loader_given_the_check_queues_the_tune_and_names_its_job(
@@ -268,6 +309,9 @@ def test_with_the_loader_given_the_check_queues_the_tune_and_names_its_job(
     assert (line["tune"], line["tune_detail"]) == (TuneState.QUEUED.value, "101")
     assert _require(*loader[:4]) == 1  # some of the loader's flags but not all
     assert "give --project, --loader, --entry and --texts together" in capsys.readouterr().err
+    assert _require(*loader, "--kind", "K11") == 1  # the last --kind counts: a picture model
+    assert "no tune here measures K11 on pytorch" in capsys.readouterr().err
+    assert len(slurm.submissions()) == 1  # no text tune is queued for it
     real_lookup = settings.lookup
 
     def being_queued(*args: Any, **kwargs: Any) -> settings.SettingsAnswer:

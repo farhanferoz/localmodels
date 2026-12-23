@@ -115,7 +115,7 @@ def slurm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Slurm:
     monkeypatch.setenv(retune.SUBMIT_ENV, str(script))
     monkeypatch.setenv(settings.STATE_DIR_ENV, str(tmp_path / "state"))
     monkeypatch.setenv(settings.RETUNE_ENV, settings.RETUNE_ON)  # pytest turns it off unless it is on
-    for name in (settings.TUNING_ENV, settings.TUNE_CHANGE_ENV):
+    for name in (settings.TUNING_ENV, settings.TUNE_CHANGE_ENV, retune.SUBMISSION_CHECK_ENV):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(settings, "inspect_hardware", lambda: GPU)
     monkeypatch.setattr(settings, "_announced", set())

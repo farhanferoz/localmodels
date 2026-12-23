@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from localmodels.enums import DeviceType, WorkloadKind
 from localmodels.hardware import ignoring_visibility, inspect_hardware
@@ -29,6 +29,7 @@ from localmodels.stack import (
     DEFAULT_MAX_UNTUNED_HOURS,
     MEASURED_STATUSES,
     NVIDIA_VERSION_FILE,
+    TUNED_KINDS,
     Engine,
     SettingsStatus,
     StoreState,
@@ -43,19 +44,6 @@ if TYPE_CHECKING:
     from localmodels.settings import ModelIdentity, SettingsAnswer, TuneRecipe
 
 GATE_LOG: Final = "gate.jsonl"  # in the settings store, beside the records
-#: What this package's own tunes measure. llama_tune's --kind takes K1-K3; the in-process tune sends a model
-#: texts and compares scores, so it covers no speech (K7), training (K8-K10) or pictures (K11).
-TUNED_KINDS: Final = {
-    Engine.LLAMA_CPP: (WorkloadKind.K1, WorkloadKind.K2, WorkloadKind.K3),
-    Engine.PYTORCH: (
-        WorkloadKind.K1,
-        WorkloadKind.K2,
-        WorkloadKind.K3,
-        WorkloadKind.K4,
-        WorkloadKind.K5,
-        WorkloadKind.K6,
-    ),
-}
 #: Said with every refusal for want of a record (D33): the owner's other way through the process.
 OR_REASON: Final = (
     "or, if it cannot be measured first, say why with --reason '<why>', which is kept in the log"
@@ -96,7 +84,12 @@ class _Asked(NamedTuple):
     @property
     def quick(self) -> bool:
         """Whether it is a quick or throwaway test, which needs no record."""
-        return not self.production and self.hours <= self.max_untuned_hours
+        return not self.production and 0 < self.hours <= self.quick_hours
+
+    @property
+    def quick_hours(self) -> float:
+        """The longest quick test: the caller may ask for less than the default, never more."""
+        return min(self.max_untuned_hours, DEFAULT_MAX_UNTUNED_HOURS)
 
 
 def _tune_command(model: ModelIdentity, kind: WorkloadKind, engine: Engine, recipe: TuneRecipe | None) -> str:
@@ -122,20 +115,17 @@ def _tune_command(model: ModelIdentity, kind: WorkloadKind, engine: Engine, reci
     )
 
 
-def _identity_problem(model: ModelIdentity, engine: Engine) -> str:
-    """Why no tune files a record under this identity for ``engine``; "" when one may.
+def _call_problem(asked: _Asked) -> str:
+    """What is wrong with the call itself; "" for nothing. No written reason makes up for it.
 
     A PyTorch record is under the snapshot (the in-process tune's) or under files (a project's own tune), so
     neither is a misnamed call; ``_why_refused`` names the other identity when it holds the record.
     """
-    if engine is Engine.LLAMA_CPP and not model.files:
+    if not asked.hours > 0:  # NaN included
+        return f"a job's expected run time is above 0 h, not {asked.hours:g}"
+    if asked.engine is Engine.LLAMA_CPP and not asked.model.files:
         return "a llama.cpp model's records are filed by its files: give --file for each part"
     return ""
-
-
-def _driver_file() -> str:
-    """The file that shows this host has a GPU driver loaded; "" without one."""
-    return next((str(path) for path in DRIVER_FILES if path.exists()), "")
 
 
 @contextmanager
@@ -143,10 +133,10 @@ def _job_gpu() -> Iterator[HardwareReport]:
     """The GPU the job will get, for the block and every probe in it.
 
     ``submit.py`` runs a job's ``--check`` with the GPU hidden by the visibility variables, and the job itself
-    gets the GPU; so on a host with a GPU the variables are ignored when they leave this process none.
+    gets the GPU; so the variables are ignored when they leave this process none.
     """
     report = inspect_hardware()
-    if report.device is DeviceType.CPU and _driver_file():
+    if report.device is DeviceType.CPU:
         with ignoring_visibility():
             yield inspect_hardware()
     else:
@@ -166,7 +156,7 @@ def _no_gpu(report: HardwareReport) -> _NoGpu | None:
     """
     if report.device is not DeviceType.CPU:
         return None
-    if driver := _driver_file():
+    if driver := next((str(path) for path in DRIVER_FILES if path.exists()), ""):
         return _NoGpu(
             f"this process sees no GPU though the host has one ({driver}), so no GPU record can be found",
             "run the check where the job's GPU is visible: the submitting shell, not a CPU-only job",
@@ -224,11 +214,11 @@ def _decide(asked: _Asked, recipe: TuneRecipe | None) -> tuple[GateDecision, Set
     """The decision, and the lookup answer it was made from (None when no lookup was needed)."""
     if asked.quick:
         reason = (
-            f"expected {asked.hours:g} h, at most {asked.max_untuned_hours:g} h: go ahead as a quick or "
+            f"expected {asked.hours:g} h, at most {asked.quick_hours:g} h: go ahead as a quick or "
             "throwaway test; a longer run, or production use, needs a measured record or a written reason"
         )
         return GateDecision(allowed=True, reason=reason), None
-    if problem := _identity_problem(asked.model, asked.engine):
+    if problem := _call_problem(asked):
         return GateDecision(allowed=False, reason=problem, remedy="fix the call"), None
     decision, answer = _by_record(asked, recipe)
     if decision.allowed or not asked.written_reason:
@@ -337,7 +327,13 @@ def require(
     refusal names. The decision is logged, allows included; a check that fails is a logged refusal naming the
     error, so a project's submit script gets a decision, not a traceback.
     """
-    asked = _Asked(model, kind, engine, hours, max_untuned_hours, production, written_reason.strip())
+    return _require(
+        _Asked(model, kind, engine, hours, max_untuned_hours, production, written_reason.strip()), recipe
+    )
+
+
+def _require(asked: _Asked, recipe: TuneRecipe | None) -> GateDecision:
+    """``require`` for a job already described."""
     try:
         decision, answer = _decide(asked, recipe)
     except Exception as exc:  # noqa: BLE001 - a guard decides; an error it cannot settle refuses the job
@@ -349,47 +345,50 @@ def require(
 
 def cmd_settings_require(args: argparse.Namespace) -> int:
     """`localmodels settings require`: exit 0 when the job may be submitted, 1 when it is refused."""
-    from localmodels.settings import identity_of  # noqa: PLC0415 - the lookup's module, loaded by the check
+    from localmodels import settings  # noqa: PLC0415 - the lookup's module, loaded by the check
 
-    loader_flags = (args.project, args.loader, args.entry, args.texts)
-    if any(loader_flags) and not all(loader_flags):
-        sys.stderr.write(
-            "settings require: give --project, --loader, --entry and --texts together, or none\n"
-        )
-        return 1
-    try:
-        model = identity_of(args.model, args.revision, args.file)
-    except ValueError as exc:
-        sys.stderr.write(f"settings require: cannot identify the model (give --revision or --file): {exc}\n")
-        return 1
-    if args.reason is not None and not args.reason.strip():
-        sys.stderr.write("settings require: --reason is empty; say why the model cannot be measured first\n")
-        return 1
     kind, engine = WorkloadKind(args.kind), Engine(args.engine)
-    written = (args.reason or "").strip()
-    asked = _Asked(model, kind, engine, args.hours, args.max_untuned_hours, args.production, written)
-    recipe = None
-    if all(loader_flags) and engine is Engine.PYTORCH and not asked.quick:
-        try:
-            recipe = _recipe(args, model, kind)
-        except Exception as exc:  # noqa: BLE001 - the project's own loader code; any failure is a logged refusal
-            failure = f"{type(exc).__name__}: {exc}"
-            reason = f"the loader {args.loader} gave no declaration for {args.entry}: {failure}"
-            remedy = "fix --loader or --entry: the factory must import and declare the entry"
-            refused = GateDecision(allowed=False, reason=reason, remedy=remedy)
-            _logged(refused, None, asked)
-            return 1
-    decision = require(
+    unidentified = ""
+    try:
+        model = settings.identity_of(args.model, args.revision, args.file)
+    except ValueError as exc:  # a quick test needs no identity; anything else is refused below
+        model = settings.ModelIdentity(repository=args.model, unpinned="not identified")
+        unidentified = exc.errors()[0]["msg"] if isinstance(exc, ValidationError) else str(exc)
+    asked = _Asked(
         model,
         kind,
-        engine=engine,
-        hours=args.hours,
-        max_untuned_hours=args.max_untuned_hours,
-        production=args.production,
-        written_reason=written,
-        recipe=recipe,
+        engine,
+        args.hours,
+        args.max_untuned_hours,
+        args.production,
+        (args.reason or "").strip(),
     )
-    return 0 if decision.allowed else 1
+    recipe = None
+    if not asked.quick:
+        if unidentified:
+            remedy = "give --revision or --file"
+            if args.file:
+                remedy = "each --file must be in the Hugging Face cache at --revision, where its hash is read"
+            return _refuse_call(asked, f"cannot identify the model: {unidentified}", remedy)
+        loader_flags = (args.project, args.loader, args.entry, args.texts)
+        if any(loader_flags) and not all(loader_flags):
+            remedy = "give --project, --loader, --entry and --texts together, or none"
+            return _refuse_call(asked, "only some of the loader's flags are given", remedy)
+        if all(loader_flags) and engine is Engine.PYTORCH and kind in TUNED_KINDS[engine]:
+            try:
+                recipe = _recipe(args, model, kind)
+            except Exception as exc:  # noqa: BLE001 - the project's own loader code; any failure is a logged refusal
+                failure = f"{type(exc).__name__}: {exc}"
+                reason = f"the loader {args.loader} gave no declaration for {args.entry}: {failure}"
+                remedy = "fix --loader or --entry: the factory must import and declare the entry"
+                return _refuse_call(asked, reason, remedy)
+    return 0 if _require(asked, recipe).allowed else 1
+
+
+def _refuse_call(asked: _Asked, reason: str, remedy: str) -> int:
+    """Refuse a call that cannot be looked up as it is, logged like any other decision; the exit code."""
+    _logged(GateDecision(allowed=False, reason=reason, remedy=remedy), None, asked)
+    return 1
 
 
 def _recipe(args: argparse.Namespace, model: ModelIdentity, kind: WorkloadKind) -> TuneRecipe:
@@ -427,7 +426,7 @@ def register_require(commands: argparse._SubParsersAction[argparse.ArgumentParse
         "--max-untuned-hours",
         type=float,
         default=DEFAULT_MAX_UNTUNED_HOURS,
-        help="a quick or throwaway test, expected to run no longer, needs no measured record",
+        help="a quick or throwaway test, expected to run no longer, needs no measured record; at most 1",
     )
     p.add_argument(
         "--production",

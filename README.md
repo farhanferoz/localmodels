@@ -191,8 +191,8 @@ Every location is an environment variable with a default. A caller or a flag ove
 
 ## Rules and llama.cpp builds
 
-`localmodels rules show K2` prints the measured rule for one kind of workload (K1 interactive text generation to K10
-fine-tuning; `src/localmodels/rules.md`): the rule, its evidence, the stack it was measured on (a `stamp:` line) and
+`localmodels rules show K2` prints the measured rule for one kind of workload (K1 interactive text generation to K11
+picture generation; `src/localmodels/rules.md`): the rule, its evidence, the stack it was measured on (a `stamp:` line) and
 a benchmark recipe, then the newest digest lines for that kind. `localmodels rules check` compares every stamp with
 this host and the current llama.cpp build and exits 1 when a stamped component changed, naming the rules to re-measure;
 it also lists stamps that do not name the models they were measured on (`model=`).
@@ -220,7 +220,7 @@ An answer without a record says so: a quick or throwaway test (up to 1 h) can go
 passes `localmodels settings require --model REPO --revision REV --kind K6 --engine pytorch --hours 4 [--production] [--reason TEXT]`.
 It exits 0 for a quick test, for a model with a record here (a stale one included), and for a job whose `--reason` says why the model
 cannot be measured first; `--production` asks for a record or a reason however short the job is. Otherwise it exits 1 and names the tune
-to run or, for work no tune here covers (pictures, speech, training, a container engine), how to file your own measurement
+to run (or the one already queued) or, for work no tune here covers (pictures, speech, training, a container engine), how to file your own measurement
 (`localmodels.settings.adopt`). Each decision is a line in `~/.local/state/localmodels/settings/gate.jsonl`. It works as the
 `--check` of slurm's `submit.py` and `urgent.py` (one command: a job with a check of its own calls it from that script), although a
 check runs with the GPU hidden; from a check it queues no tune.

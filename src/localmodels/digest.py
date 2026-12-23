@@ -585,7 +585,7 @@ SOURCES: dict[Source, SourceSpec] = {
     Source.D3: SourceSpec("llama.cpp", LLAMA_KINDS, check_llama_discussions),
     Source.D4: SourceSpec("PyTorch", TORCH_KINDS, check_pytorch),
     Source.D5: SourceSpec("PyTorch libraries", TORCH_KINDS, check_libraries),
-    Source.D6: SourceSpec("vLLM/SGLang/TRT-LLM", (WorkloadKind.K2,), check_engines),
+    Source.D6: SourceSpec("vLLM/SGLang/TRT-LLM", (WorkloadKind.K2, WorkloadKind.K11), check_engines),
     Source.D7: SourceSpec("NVIDIA docs", ALL_KINDS, check_spark_docs),
     Source.D8: SourceSpec("NVIDIA forum", SERVING_KINDS, check_forum),
     Source.D9: SourceSpec("NVIDIA playbooks", SERVING_KINDS, check_playbooks),

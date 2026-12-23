@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from localmodels.enums import Precision  # noqa: TC001 - pydantic needs it at runtime
+from localmodels.enums import Precision, WorkloadKind
 from localmodels.hardware import _ROCM_SYSTEM_ROOT, _nvml_read
 from localmodels.pinned import PinnedFile  # noqa: TC001 - pydantic needs it at runtime
 from localmodels.version import package_version
@@ -83,6 +83,21 @@ class Engine(StrEnum):
     TRTLLM = "trtllm"
 
 
+#: What this package's own tunes measure. ``llama_tune`` covers K1-K3; the in-process tune sends a model texts
+#: and compares scores, so it covers no speech (K7), training (K8-K10) or pictures (K11).
+TUNED_KINDS: Final = {
+    Engine.LLAMA_CPP: (WorkloadKind.K1, WorkloadKind.K2, WorkloadKind.K3),
+    Engine.PYTORCH: (
+        WorkloadKind.K1,
+        WorkloadKind.K2,
+        WorkloadKind.K3,
+        WorkloadKind.K4,
+        WorkloadKind.K5,
+        WorkloadKind.K6,
+    ),
+}
+
+
 class SpecType(StrEnum):
     """llama.cpp speculative decoding (``--spec-type``)."""
 
@@ -106,7 +121,7 @@ class SettingsStatus(StrEnum):
 #: The statuses that rest on a measurement of this model on this machine (D2 keeps a stale record in use).
 MEASURED_STATUSES: Final = frozenset({SettingsStatus.TUNED, SettingsStatus.STALE})
 #: An unmeasured model may run this long as a quick or throwaway test (D33; first asked for on 2026-11-19 as
-#: "refuses a GPU job expected over ~1 h"). The default of `settings require --max-untuned-hours`.
+#: "refuses a GPU job expected over ~1 h"). `settings require --max-untuned-hours` can only lower it.
 DEFAULT_MAX_UNTUNED_HOURS: Final = 1.0
 
 

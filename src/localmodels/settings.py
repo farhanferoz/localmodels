@@ -45,6 +45,8 @@ from localmodels.serving.tune import (
 )
 from localmodels.stack import (
     DEFAULT_MAX_UNTUNED_HOURS,
+    MEASURED_STATUSES,
+    TUNED_KINDS,
     UNKNOWN,
     Engine,
     LlamaLayout,
@@ -91,7 +93,6 @@ RETUNE_ENV: Final = (
 )
 RETUNE_ON: Final = "on"
 PYTEST_ENV: Final = "PYTEST_CURRENT_TEST"  # set by pytest while a test runs
-SUBMISSION_CHECK_ENV: Final = "GPUJOBS_CHECK"  # set by slurm's submit.py while it runs a job's ``--check``
 TUNE_CHANGE_ENV: Final = "LOCALMODELS_TUNE_CHANGE"  # the change a tune job was queued for (``retune.py``)
 #: Enabled only after the first real llama.cpp tune has run through slurm (HL5).
 LLAMA_AUTO_RETUNE: Final = False
@@ -100,6 +101,9 @@ _TUNED_FIELDS: Final = {
     Engine.PYTORCH: frozenset({"dtype", "options"}),
     Engine.LLAMA_CPP: frozenset({"n_ubatch", "spec", "spec_draft_file", "model_file"}),
 }
+
+#: The engines a record that names none can be of: the two with a tune when records named none yet.
+_UNNAMED_ENGINES: Final = (Engine.PYTORCH, Engine.LLAMA_CPP)
 
 log = logging.getLogger(__name__)
 
@@ -562,7 +566,8 @@ def _pick(
     records: list[SettingsRecord], hardware: str, build: str | None, engine: Engine
 ) -> SettingsRecord | None:
     """This machine's newest record for ``engine``, preferring the one made on the caller's ``build``."""
-    mine = [r for r in records if r.hardware == hardware and r.engine in (None, engine)]
+    engines = (None, engine) if engine in _UNNAMED_ENGINES else (engine,)
+    mine = [r for r in records if r.hardware == hardware and r.engine in engines]
     return max(
         [r for r in mine if build is None or r.build == build] or mine,
         key=lambda r: r.measured_at.timestamp(),
@@ -656,19 +661,13 @@ def lookup(  # noqa: PLR0913 - the call signature of design 3.1
         notes.append(f"{name}: {choice.note()}.")
         identity_notes += 1
 
-    report = None  # the hardware probed for the answer
-    if engine is Engine.LLAMA_CPP_PYTHON:
-        answer.tune = TuneState.NOT_AVAILABLE
-        notes.append(f"{name}: llama-cpp-python has no tune path yet; it runs the caller's default settings.")
-        notes.append(_unmeasured_note(name))
-    else:
-        report = _from_store(answer, (engine, build, libraries), legacy_path, notes)
+    report = _from_store(answer, (engine, build, libraries), legacy_path, notes)
 
     if pin is not None:
         # the store's problem note, if any, follows the identity notes and still holds when pinned
         _pin(answer, pin, notes, identity_notes + (answer.store is not StoreState.OK))
     # the tune is decided after the pin, which wants none; a tune is submitted from here, never before
-    if answer.tune_plan and report is not None:
+    if answer.tune_plan:
         answer.tune = TuneState.NOT_NEEDED
         if note := _decide_tune(answer, answer.tune_plan, (recipe, retune, explicit, build), report):
             notes.append(f"A {answer.tune_plan.value} tune is wanted; {note}.")
@@ -763,6 +762,8 @@ def _pin(answer: SettingsAnswer, pin: Path, notes: list[str], keep: int) -> None
     now = _store_now(answer, entry)
     answer.pinned_vs_store = now or "the store agrees"
     del notes[keep:]
+    if entry.status not in MEASURED_STATUSES and answer.status not in MEASURED_STATUSES:
+        notes.append(_unmeasured_note(name))
     if now:
         notes.append(
             f"{name}: settings pinned in {pin} on {entry.pinned_at:%Y-%m-%d} stay in use; "
@@ -933,11 +934,6 @@ def _refused_tune(
         (os.environ.get(TUNING_ENV) == TUNING_ON, TuneState.NOT_NEEDED, ""),  # a tune job's own load
         (retune == RetunePolicy.OFF or switched_off, TuneState.DISABLED, why_off),
         (
-            bool(os.environ.get(SUBMISSION_CHECK_ENV)),
-            TuneState.DISABLED,  # submit.py would refuse the tune, and that would be kept as a failed one
-            "this runs inside a job's submission check, which queues no jobs",
-        ),
-        (
             bool(fields and explicit and fields <= set(explicit)),
             TuneState.NOTHING_TO_TUNE,
             "the caller's explicit settings cover every field a tune sets",
@@ -1075,9 +1071,16 @@ def _unmeasured_note(name: str) -> str:
 def _from_rule(answer: SettingsAnswer, notes: list[str], hardware: str) -> None:
     """No record: the rule of the kind if it names this model, else the caller's default. A tune is wanted."""
     name = f"{answer.model.repository} ({answer.kind.value})"
+    if answer.engine is Engine.LLAMA_CPP_PYTHON:
+        answer.tune = TuneState.NOT_AVAILABLE
+        notes.append(f"{name}: llama-cpp-python has no tune path yet; it runs the caller's default settings.")
+        notes.append(_unmeasured_note(name))
+        return
     answer.tune_plan = TunePlan.FULL
     answer.rule = _rule(answer.kind, answer.model.repository)
-    if answer.rule is None:
+    if answer.rule is None and answer.kind not in TUNED_KINDS.get(answer.engine, ()):
+        notes.append(f"{name} has no rule, and no tune here measures it; it runs the caller's settings.")
+    elif answer.rule is None:
         notes.append(untuned_message(name, hardware))
     elif answer.rule.applied:
         answer.status, answer.source = SettingsStatus.RULE, SettingsSource.RULE

@@ -423,6 +423,11 @@ def test_a_pin_keeps_the_first_answer_for_each_model_kind_and_engine(
         PINNED, T, record_id, "proj",
     )  # fmt: skip
     assert (pinned.stale, pinned.rule, pinned.tune) == ([], None, NOT_NEEDED)
+    assert not any("not measured on this machine" in note for note in again.notes)
+    for _ in range(2):  # an unmeasured answer says so each time, also once it is pinned
+        unmeasured = lookup(DETECTOR, WorkloadKind.K6, pin=tmp_path / "other.json")
+        assert any("not measured on this machine" in note for note in unmeasured.notes)
+    assert unmeasured.status is PINNED
     # a pin made from a stale answer, with a caller's own dtype on top that is not pinned
     put(QWEN, WorkloadKind.K5, stack=NEWER_DRIVER)
     stale = lookup(QWEN, WorkloadKind.K5, pin=pin, explicit={"dtype": "float32"}).stamp()

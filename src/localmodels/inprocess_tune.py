@@ -47,6 +47,7 @@ from localmodels.serving.tune import (
     run_tune,
     score_agreement,
 )
+from localmodels.stack import TUNED_KINDS, Engine
 
 if TYPE_CHECKING:
     import argparse
@@ -288,7 +289,7 @@ def register_tune(commands: argparse._SubParsersAction[argparse.ArgumentParser])
     p.add_argument("--entry", required=True, help="the project's name for the model, passed to the factory")
     p.add_argument("--model", required=True, help="Hugging Face repository id")
     p.add_argument("--revision", required=True, help="the snapshot's 40-character commit")
-    p.add_argument("--kind", required=True, choices=[k.value for k in WorkloadKind])
+    p.add_argument("--kind", required=True, choices=[k.value for k in TUNED_KINDS[Engine.PYTORCH]])
     p.add_argument(
         "--texts", required=True, help='JSONL of {"id": ..., "text": ...}, the project\'s own texts'
     )
