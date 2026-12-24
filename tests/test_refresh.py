@@ -383,7 +383,7 @@ def test_measure_passing_candidate_switches_records_and_deletes_the_base(world: 
     assert refresh.headline(view).startswith(
         "refresh 2026-11-01: llama.cpp b12 (f00dcafe1) switched (slowdown 0.5 %"
     )
-    assert refresh.rules_line(view) == "rules re-measured: K1 K2 K3; with a reason: K5 K6 K8 K9"
+    assert refresh.rules_line(view) == "rules re-measured: K1 K2 K3; with a reason: K5 K6 K8 K9 K11"
     lines = digest.check_refresh(Context(None, ""))  # type: ignore[arg-type]
     assert [f.text for f in lines] == [refresh.headline(view), refresh.rules_line(view)]
 
