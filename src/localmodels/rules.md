@@ -143,8 +143,33 @@ For every kind:
 
 ## K11 picture generation (a prompt in, or a prompt and a picture; a picture out)
 
-- No measured rule yet, for the engine or for any model.
+- Rule K11.engine: SGLang Diffusion (`sglang.multimodal_gen`), installed natively in the project's own environment,
+  `performance_mode="speed"`, bf16, one picture at a time, at the publisher's size and number of steps. No lossy cache,
+  no compile, and the picture decoded whole (not in tiles).
+- Rule K11.variant: when the model has a distilled few-step variant, compare that one first, on the project's own
+  prompts.
+- The two jobs measured: a 2048 x 2048 picture from a prompt alone (A), and a 2752 x 1536 picture from a prompt and a
+  style-reference picture (B). They hold almost the same number of pixels, so B's extra time and memory come mainly
+  from the reference picture, not from the size.
+- Evidence, engine: Qwen-Image-2.1 at 40 steps took 202 s for A (median of 7, 200-230) and 226 s for B (median of 4,
+  220-228) on SGLang, against 257 s (median of 8, 256-262) and 277 s (6 pictures, 276-278) on diffusers 0.44.0.dev0:
+  1.27x and 1.22x faster. Four more of A on diffusers took 290-317 s in a job at its memory limit, and are left out. It
+  loaded in 100 s against 164-174 s, and the job's memory peak was 57 GB against 80-90 GB (MH; same steps and sizes,
+  other prompts; SGLang also turns on TF32 and reduced-precision bf16 sums, the diffusers script did not).
+- Evidence, variant: Qwen-Image-2.1-Turbo, 8 steps on SGLang, took 40 s for A (median of 14, 39-87) and 48 s for B
+  (median of 8, 45-53), 5.0x and 4.8x faster than the 40-step model, with the same memory (MH). On 7 labelled figures
+  and 4 covers it was judged by eye as good, with two tries a drawing against the 40-step model's one; for 3 of the 11
+  the 40-step model's picture was still chosen. A model that read the labels back found every one in 13 of Turbo's 14
+  figures and in 7 of 7.
+- Memory on the card (reserved by torch, SGLang): 39.6 GiB for A, 44.1 GiB for the first A after a load, 48.6 GiB for
+  B. The first pictures after a load decode in 17-49 s against about 2 s; only Turbo's very first was slow as a whole.
+- Not measured: Turbo on diffusers, other precisions, torch.compile, several pictures at once, the same prompts and
+  seeds on both engines.
 - Quality check after a change: the same prompts and seeds, judged by eye against the reference engine's pictures.
-- Recipe: seconds a picture after the load, load time and peak memory, at the size and number of steps the pictures
-  will be used at, with the card to itself, on each engine that runs the model (diffusers is the reference); and the
-  model's distilled few-step variant, when it has one, beside it.
+- Stale when: SGLang, PyTorch or the driver changes, or the model revision changes.
+- stamp: sglang=1.0.1 torch=2.15.0+cu132 driver=580.196.07 cuda=13.0 kernel=7.0.0-1027-nvidia dgx_os=7.6.0 date=2026-12-23 model=Qwen/Qwen-Image-2.1,Qwen/Qwen-Image-2.1-Turbo
+- Recipe (GPU-minutes for each engine: 23 to 30 for a 40-step model, about 7 for a few-step one): seconds a picture
+  after the load, load time and peak memory, at the size and number of steps the pictures will be used at and with a
+  reference picture if they will have one, 3 pictures of each sort, with the card to itself, on each engine that runs
+  the model (diffusers is the reference); and the model's distilled few-step variant, when it has one, beside it. File
+  it with `localmodels.settings.adopt`.

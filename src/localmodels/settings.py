@@ -1079,7 +1079,10 @@ def _from_rule(answer: SettingsAnswer, notes: list[str], hardware: str) -> None:
     answer.tune_plan = TunePlan.FULL
     answer.rule = _rule(answer.kind, answer.model.repository)
     if answer.rule is None and answer.kind not in TUNED_KINDS.get(answer.engine, ()):
-        notes.append(f"{name} has no rule, and no tune here measures it; it runs the caller's settings.")
+        notes.append(
+            f"{name}: no tune here measures it and the lookup has no rule value for it; it runs the caller's "
+            f"settings. `localmodels rules show {answer.kind.value}` prints what is known of such work."
+        )
     elif answer.rule is None:
         notes.append(untuned_message(name, hardware))
     elif answer.rule.applied:

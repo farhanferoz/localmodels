@@ -9,6 +9,7 @@ import pytest
 from localmodels import rules, stack
 from localmodels.cli import main
 from localmodels.enums import WorkloadKind
+from localmodels.refresh import REMEASURED_KINDS
 from localmodels.rules import StampKey, rules_text, stamps
 
 if TYPE_CHECKING:
@@ -35,6 +36,8 @@ def test_every_kind_has_a_section_and_an_unknown_kind_is_refused(capsys: pytest.
     text = rules_text()
     assert all(f"\n## {kind.value} " in text for kind in WorkloadKind)
     assert all(StampKey.MODEL in stamp for _kind, stamp in stamps(text))  # each rule names its models
+    # after a driver change each one has an answer: the refresh measures it, or `rules check` gives a reason
+    assert {kind for kind, _stamp in stamps(text)} <= {*REMEASURED_KINDS, *rules.NOT_MEASURED_HERE}
     with pytest.raises(SystemExit) as exc:
         main(["rules", "show", "K12"])
     assert exc.value.code != 0

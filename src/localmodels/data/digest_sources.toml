@@ -49,8 +49,24 @@ arena_tools = [
 ]
 
 # Hugging Face: organisations whose new models are checked, and the model families we serve
-hf_orgs = ["Qwen", "unsloth", "google", "microsoft", "openai", "nvidia", "ggml-org"]
-hf_families = "(?i)qwen|phi|gemma|gpt-oss|nemotron|glm|llama"
+hf_orgs = [
+    "Qwen",
+    "unsloth",
+    "google",
+    "microsoft",
+    "openai",
+    "nvidia",
+    "ggml-org",
+    # makers of picture models (K11) that were in wide use on 2026-12-24
+    "black-forest-labs",
+    "ideogram-ai",
+    "inclusionAI",
+    "krea",
+    "MiniMaxAI",
+    "OpenMOSS-Team",
+    "Tongyi-MAI",
+]
+hf_families = "(?i)qwen|phi|gemma|gpt-oss|nemotron|glm|llama|image|flux|ideogram|krea"
 # a repository made public this many days after it was created is still reported as new (39 days seen in 2026)
 hf_late_publish_days = 90
 hf_models_per_org = 500  # newest models read; the busiest organisation created 500 in a year

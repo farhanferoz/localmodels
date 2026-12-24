@@ -47,12 +47,16 @@ _REASON_NEEDS_RECIPE: Final = (
     "the recipe runs another project's model code in that project's environment, and localmodels runs no "
     "PyTorch; a self-contained recipe is needed first"
 )
+_REASON_BY_EYE: Final = (
+    "its pictures are judged by eye; the project that draws them measures again and files a record"
+)
 #: The stamped kinds that ``localmodels refresh`` cannot re-measure, with the reason `rules check` prints.
 NOT_MEASURED_HERE: Final[dict[str, str]] = {
     WorkloadKind.K5.value: _REASON_PER_MODEL_TUNE,
     WorkloadKind.K6.value: _REASON_PER_MODEL_TUNE,
     WorkloadKind.K8.value: _REASON_NEEDS_RECIPE,
     WorkloadKind.K9.value: _REASON_NEEDS_RECIPE,
+    WorkloadKind.K11.value: _REASON_BY_EYE,
 }
 
 
